@@ -61,11 +61,21 @@ def test_log_event_attaches_fields(caplog: pytest.LogCaptureFixture) -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "kept"),
-    [("/api/health", False), ("/api/health?x=1", False), ("/api/workflows", True)],
+    ("method", "path", "status", "kept"),
+    [
+        ("GET", "/api/health", 200, False),
+        ("GET", "/api/health?x=1", 200, False),
+        ("POST", "/api/health", 405, True),
+        ("GET", "/api/health", 500, True),
+        ("GET", "/api/workflows", 200, True),
+    ],
 )
-def test_health_check_access_lines_are_dropped(path: str, kept: bool) -> None:
+def test_only_successful_health_checks_are_dropped(
+    method: str, path: str, status: int, kept: bool
+) -> None:
     # uvicorn.access args: (client_addr, method, full_path, http_version, status_code)
-    record = make_record('%s - "%s %s HTTP/%s" %d', args=("127.0.0.1:5", "GET", path, "1.1", 200))
+    record = make_record(
+        '%s - "%s %s HTTP/%s" %d', args=("127.0.0.1:5", method, path, "1.1", status)
+    )
 
     assert HealthCheckAccessFilter().filter(record) is kept

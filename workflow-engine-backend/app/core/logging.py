@@ -45,14 +45,25 @@ def _format_value(value: object) -> str:
 
 
 class HealthCheckAccessFilter(logging.Filter):
-    """Drops uvicorn access lines for the health endpoint, which is polled routinely."""
+    """Drops uvicorn access lines for successful health checks, which are polled routinely.
+
+    Failed or unusual requests to the health path are kept: they are not routine.
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
         # uvicorn.access args: (client_addr, method, full_path, http_version, status_code)
         args = record.args
-        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
-            return args[2].split("?", 1)[0] != _HEALTH_PATH
-        return True
+        if not (isinstance(args, tuple) and len(args) == 5):
+            return True
+        _, method, full_path, _, status_code = args
+        is_routine_check = (
+            method == "GET"
+            and isinstance(full_path, str)
+            and full_path.split("?", 1)[0] == _HEALTH_PATH
+            and isinstance(status_code, int)
+            and status_code < 400
+        )
+        return not is_routine_check
 
 
 def log_event(logger: logging.Logger, level: int, event: str, **fields: object) -> None:
