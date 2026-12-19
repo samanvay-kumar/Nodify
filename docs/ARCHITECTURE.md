@@ -95,12 +95,12 @@ flowchart LR
 | API types | `openapi-typescript` generates TS types from the backend's `/openapi.json` (`npm run gen:api`) |
 | Backend | Python 3.12 managed by `uv` (`uv.lock` committed), FastAPI (sync endpoints), Pydantic v2, pydantic-settings |
 | DB access | SQLAlchemy `>=2.0,<2.1` (sync, psycopg 3), Alembic migrations |
-| Database | PostgreSQL 16 with row-level security |
+| Database | PostgreSQL 16 with row-level security, hosted on **Neon** (decided in M0). Local Docker Compose Postgres is an optional alternative. |
 | Auth | JWT (PyJWT), bcrypt password hashes |
 | HTTP client | httpx (outbound webhook node) |
 | AI | Anthropic SDK with tool use for structured output. Model comes from `LLM_MODEL`. |
 | Tests | pytest. Unit tests are pure Python; integration tests run against the Compose Postgres. |
-| Local infra | Backend: Docker Compose for Postgres (api and worker can run in Compose or locally). Frontend: `npm run dev`. No app Dockerfiles: the brief asks for a local setup from the README. |
+| Local infra | Backend: Neon for Postgres; Docker Compose Postgres optional (api and worker run locally). Frontend: `npm run dev`. No app Dockerfiles: the brief asks for a local setup from the README. |
 | Lint | Backend: Ruff (dev dependency only). Frontend: ESLint with typescript-eslint. |
 
 No Redis, Celery, LangChain or extra frameworks.
@@ -124,9 +124,11 @@ No Redis, Celery, LangChain or extra frameworks.
 | `wf_worker` | Worker process | Same DML grants as `wf_app` (subject to RLS), plus `EXECUTE` on `claim_next_run()` |
 | `wf_platform` | `/platform` routes (list, create, suspend tenants; create first admin) and login lookup by email. Owns `claim_next_run()`. | `BYPASSRLS`. **Never used for deletes.** Every statement names its target, e.g. `WHERE id = :tenant_id`. |
 
-Roles are created in `db/init/01_roles.sql`, which is mounted into the Postgres container. Compose binds Postgres to **`127.0.0.1:5433`**, so it can't clash with a locally installed Postgres on 5432 and isn't reachable from other machines. pgAdmin connects to `localhost:5433`.
+**On Neon (default)** the four roles and both databases are set up in M1; connection URLs (`DATABASE_URL_*`, `TEST_DATABASE_URL_*`, direct endpoint, `sslmode=require`) live in the backend `.env`. Whether Neon's admin role can create a `BYPASSRLS` role and transfer database/schema ownership as below must be checked then.
 
-- **Created in M0** (Postgres runs init scripts only on an empty volume, so M1 must not need a volume reset): the four roles, the `workflow_engine` and `workflow_engine_test` databases (both owned by `wf_owner`), and `public` schema ownership for `wf_owner` in both, so migrations can create objects. `wf_app`, `wf_worker` and `wf_platform` get `USAGE` on the schema only. No tables, grants on tables, RLS policies or functions; those come from migrations in M1.
+**With the optional local Docker Postgres**, roles are created in `db/init/01_roles.sql`, which is mounted into the Postgres container. Compose binds Postgres to **`127.0.0.1:5433`**, so it can't clash with a locally installed Postgres on 5432 and isn't reachable from other machines. pgAdmin connects to `localhost:5433`.
+
+- **Local Docker, created in M0** (Postgres runs init scripts only on an empty volume, so M1 must not need a volume reset): the four roles, the `workflow_engine` and `workflow_engine_test` databases (both owned by `wf_owner`), and `public` schema ownership for `wf_owner` in both, so migrations can create objects. `wf_app`, `wf_worker` and `wf_platform` get `USAGE` on the schema only. No tables, grants on tables, RLS policies or functions; those come from migrations in M1.
 - **Credentials** come from environment variables (backend `.env`, passed to the container by Compose). The init script reads them with psql's `\getenv` and fails if one is missing. `.env.example` holds only local-development placeholders, and `.env` is never committed.
 - **Integration tests** run against `workflow_engine_test`, never the dev database that holds seed data.
 - **Migration ownership (M1)**: `01_roles.sql` runs `GRANT wf_platform TO wf_owner`, so the migration (running as `wf_owner`) can make `wf_platform` the owner of `claim_next_run()`. Role membership doesn't pass on `BYPASSRLS`. Migrations grant table privileges to each role explicitly. `wf_app` has `DELETE` on `tenants` for the tenant-deletion step, and only the platform delete service may run that statement.
@@ -820,8 +822,8 @@ workflow-engine/                   # repo / ZIP root (no code here)
 │   ├── pyproject.toml
 │   ├── docker-compose.yml         # db (+ optional api, worker)
 │   ├── .env.example               # DATABASE_URL_APP, DATABASE_URL_WORKER, DATABASE_URL_PLATFORM, DATABASE_URL_OWNER, JWT_SECRET, CORS_ORIGINS, ANTHROPIC_API_KEY, LLM_MODEL, SYNC_WAIT_SECONDS, UPLOAD_DIR
-│   │                              # plus POSTGRES_PASSWORD and WF_*_PASSWORD (Compose/init), LOG_LEVEL, TEST_DATABASE_URL_* (M1), SYNC_MAX_CONCURRENT (M4).
-│   │                              # Each variable is added in the milestone that first reads it.
+│   │                              # plus TEST_DATABASE_URL_*, LOG_LEVEL, POSTGRES_PASSWORD and WF_*_PASSWORD (optional local Docker),
+│   │                              # SYNC_MAX_CONCURRENT (M4). Database URL variables exist from M0 (Neon) and are read from M1.
 │   └── README.md
 │
 └── workflow-engine-frontend/                 # TypeScript project, own package.json
