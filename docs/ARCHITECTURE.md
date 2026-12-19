@@ -93,16 +93,19 @@ flowchart LR
 |---|---|
 | Frontend | React + TypeScript + Vite, `@xyflow/react` (React Flow), TanStack Query, Tailwind, React Router |
 | API types | `openapi-typescript` generates TS types from the backend's `/openapi.json` (`npm run gen:api`) |
-| Backend | Python 3.12, FastAPI (sync endpoints), Pydantic v2 |
-| DB access | SQLAlchemy 2.0 (sync, psycopg 3), Alembic migrations |
+| Backend | Python 3.12 managed by `uv` (`uv.lock` committed), FastAPI (sync endpoints), Pydantic v2, pydantic-settings |
+| DB access | SQLAlchemy `>=2.0,<2.1` (sync, psycopg 3), Alembic migrations |
 | Database | PostgreSQL 16 with row-level security |
 | Auth | JWT (PyJWT), bcrypt password hashes |
 | HTTP client | httpx (outbound webhook node) |
 | AI | Anthropic SDK with tool use for structured output. Model comes from `LLM_MODEL`. |
 | Tests | pytest. Unit tests are pure Python; integration tests run against the Compose Postgres. |
 | Local infra | Backend: Docker Compose for Postgres (api and worker can run in Compose or locally). Frontend: `npm run dev`. No app Dockerfiles: the brief asks for a local setup from the README. |
+| Lint | Backend: Ruff (dev dependency only). Frontend: ESLint with typescript-eslint. |
 
 No Redis, Celery, LangChain or extra frameworks.
+
+**Version pins**: TypeScript is pinned to `5.9.3` because typescript-eslint and openapi-typescript don't support TypeScript 7. Other dependencies use compatible ranges, and both projects commit their lockfiles (`uv.lock`, `package-lock.json`). Frontend tests: none in M0 (lint, build and manual checks); reconsider in M7.
 
 ---
 
@@ -121,7 +124,12 @@ No Redis, Celery, LangChain or extra frameworks.
 | `wf_worker` | Worker process | Same DML grants as `wf_app` (subject to RLS), plus `EXECUTE` on `claim_next_run()` |
 | `wf_platform` | `/platform` routes (list, create, suspend tenants; create first admin) and login lookup by email. Owns `claim_next_run()`. | `BYPASSRLS`. **Never used for deletes.** Every statement names its target, e.g. `WHERE id = :tenant_id`. |
 
-Roles are created in `db/init/01_roles.sql`, which is mounted into the Postgres container. Compose maps Postgres to host port **5433**, so it can't clash with a locally installed Postgres on 5432. pgAdmin connects to `localhost:5433`.
+Roles are created in `db/init/01_roles.sql`, which is mounted into the Postgres container. Compose binds Postgres to **`127.0.0.1:5433`**, so it can't clash with a locally installed Postgres on 5432 and isn't reachable from other machines. pgAdmin connects to `localhost:5433`.
+
+- **Created in M0** (Postgres runs init scripts only on an empty volume, so M1 must not need a volume reset): the four roles, the `workflow_engine` and `workflow_engine_test` databases (both owned by `wf_owner`), and `public` schema ownership for `wf_owner` in both, so migrations can create objects. `wf_app`, `wf_worker` and `wf_platform` get `USAGE` on the schema only. No tables, grants on tables, RLS policies or functions; those come from migrations in M1.
+- **Credentials** come from environment variables (backend `.env`, passed to the container by Compose). The init script reads them with psql's `\getenv` and fails if one is missing. `.env.example` holds only local-development placeholders, and `.env` is never committed.
+- **Integration tests** run against `workflow_engine_test`, never the dev database that holds seed data.
+- **Migration ownership (M1)**: `01_roles.sql` runs `GRANT wf_platform TO wf_owner`, so the migration (running as `wf_owner`) can make `wf_platform` the owner of `claim_next_run()`. Role membership doesn't pass on `BYPASSRLS`. Migrations grant table privileges to each role explicitly. `wf_app` has `DELETE` on `tenants` for the tenant-deletion step, and only the platform delete service may run that statement.
 
 ### Policy (applied to every tenant table in a migration)
 ```sql
@@ -222,7 +230,7 @@ erDiagram
     USERS {
         uuid id PK
         uuid tenant_id FK "TENANT"
-        text email UK
+        text email UK "unique across all tenants"
         text name
         text password_hash
         text role "admin or member"
@@ -298,6 +306,7 @@ erDiagram
         text node_id
         uuid task_type_id FK
         uuid assignee_id FK
+        text title "rendered from the node's title template at creation"
         text status "open completed rejected"
         jsonb form_schema "snapshot of task type fields"
         jsonb form_data
@@ -567,6 +576,7 @@ The engine never imports FastAPI and never calls the LLM.
 ### Task node details
 - Static assignee (`user_id`), or dynamic (`template` resolving to a user id or email). A dynamic assignee is checked at run time: active and in this tenant, otherwise the node fails.
 - Creating the task, the notification, the `waiting` node_run and setting the run to `paused` happen in **one transaction**.
+- The task stores `title` (M5): the node's `title` template rendered once at creation, so the inbox never re-renders it.
 - The task stores `form_schema`, a copy of the task type's fields at creation. The form is shown and validated against that copy, so editing a task type later never breaks open tasks.
 - **Decision**: in one transaction, close the task, record the decision and fields as the node output, and mark the node_run `success`. Then:
   - if the chosen handle has an edge, set `current_node_id` to it and the run to `queued`;
@@ -636,7 +646,13 @@ sequenceDiagram
 
 **Idempotency decision** is a pure function used by the trigger service, so it can be unit-tested. `decide_idempotency(existing_run | None, payload_hash) -> CREATE | RETURN_EXISTING | CONFLICT` returns CREATE when there is no existing run, RETURN_EXISTING when the hashes match, and CONFLICT otherwise. The unique index is what makes it hold under concurrency.
 
+**Payload hash (M4)**: `payload_hash` is the SHA-256 hex digest of canonical JSON, `json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` encoded as UTF-8. Key order and whitespace therefore never cause a false 409.
+
+**Poll token on a duplicate trigger (M4, open requirement)**: a duplicate trigger that returns the existing run must still give the caller a **working** poll token. Returning `null` fails exactly when it matters: the caller is retrying because the original response was lost. Leading option: derive the token as `HMAC-SHA256(POLL_TOKEN_SECRET, run_id)` instead of storing a random token's hash, so it can be re-issued. Decide before building M4.
+
 **Sync mode**: returns the final result (200) when the run ends within `SYNC_WAIT_SECONDS`. A run that pauses at a task, or is still running at the deadline, returns 202 with `status: paused|running` and the polling details. It is never presented as a final result. Callers who expect human steps should use async.
+
+**Sync wait cap (M4)**: endpoints are sync, so each waiting sync call holds one threadpool thread for up to `SYNC_WAIT_SECONDS`. A semaphore caps concurrent sync waits at `SYNC_MAX_CONCURRENT` (default 20). When it's full, the trigger still stores the run and returns 202 immediately, the same as a sync call that didn't finish in time, so sync callers can't starve the API.
 
 **Scaling (1 lakh calls at once):** the trigger does only a rate-limit check plus one insert, so it stays cheap. Excess traffic gets 429 per tenant. Runs wait in Postgres, and workers scale out because `SKIP LOCKED` stops two workers claiming the same run. Next steps are a broker with an outbox, and partitioning the run tables. Actual throughput needs a load test.
 
@@ -665,7 +681,7 @@ flowchart LR
 |---|---|
 | Base URL | Frontend reads `VITE_API_BASE_URL` (default `http://localhost:8000`). All app routes live under `/api`. Trigger routes `/hooks/*` are for external callers, not the frontend. |
 | CORS | Backend allows only origins in `CORS_ORIGINS` (default `http://localhost:5173`), with `Authorization` and `Content-Type` headers. |
-| Auth | `POST /api/auth/login` returns `{ access_token, user }`. The frontend keeps the token in memory plus `sessionStorage` and sends it as `Authorization: Bearer`. A 401 sends the user back to `/login`. No cookies, so no CSRF handling is needed. |
+| Auth | `POST /api/auth/login` returns `{ access_token, user }`. It is the **one login endpoint** for tenant users and platform admins (M1). The JWT carries `typ: "tenant" \| "platform"`. Tenant tokens carry `user_id` and `tenant_id`. Platform tokens carry the platform admin id and no `tenant_id`, and are accepted **only** on `/api/platform/*`; tenant tokens are rejected there. Login has no tenant input, so `users.email` is unique across all tenants. The frontend keeps the token in memory plus `sessionStorage` and sends it as `Authorization: Bearer`. A 401 sends the user back to `/login`. No cookies, so no CSRF handling is needed. |
 | Types | The backend's Pydantic schemas are the single definition. The frontend regenerates `src/api/schema.d.ts` from `/openapi.json` whenever the API changes. Don't hand-write duplicate types. |
 | Errors | Every non-2xx response uses the shared error shape below. The frontend shows `message` and maps `details` to form fields. |
 | Links | The backend stores relative links in notifications (`/tasks/{id}`). The frontend router resolves them. The backend never needs the frontend's URL. |
@@ -674,7 +690,11 @@ flowchart LR
 
 ### 9.2 Endpoints
 
-All errors use this shape: `{ "error": { "code": "string", "message": "string", "details": [] } }`.
+All errors use this shape: `{ "error": { "code": "string", "message": "string", "details": [ { "field": "string", "message": "string" } ] } }`.
+
+- `details` is empty unless the error concerns specific fields. `field` is the dotted path inside the request, without FastAPI's `body`/`query`/`path` prefix (for example `email` or `fields.reason`).
+- Request validation failures return 422 with `code: "validation_error"`. Unknown routes return 404 `not_found`, wrong methods 405 `method_not_allowed`, and unhandled errors 500 `internal_error` with a generic message (the cause is logged, never returned).
+- The shape is the `ErrorResponse` schema in OpenAPI, so the frontend's generated types include it.
 
 ### Core endpoints
 
@@ -700,6 +720,7 @@ All errors use this shape: `{ "error": { "code": "string", "message": "string", 
 ### Everything else
 | Area | Endpoints |
 |---|---|
+| Health | `GET /api/health` returns `{ "status": "ok" }`. Static application check, no DB access, not logged. |
 | Auth | `POST /api/auth/login`, `GET /api/auth/me` |
 | Platform | `GET/POST /api/platform/tenants`, `POST /api/platform/tenants/{id}/suspend`, `.../activate`, `DELETE /api/platform/tenants/{id}` |
 | Settings | `GET/PATCH /api/settings` (timezone, signing secret, rate limit) |
@@ -799,6 +820,8 @@ workflow-engine/                   # repo / ZIP root (no code here)
 │   ├── pyproject.toml
 │   ├── docker-compose.yml         # db (+ optional api, worker)
 │   ├── .env.example               # DATABASE_URL_APP, DATABASE_URL_WORKER, DATABASE_URL_PLATFORM, DATABASE_URL_OWNER, JWT_SECRET, CORS_ORIGINS, ANTHROPIC_API_KEY, LLM_MODEL, SYNC_WAIT_SECONDS, UPLOAD_DIR
+│   │                              # plus POSTGRES_PASSWORD and WF_*_PASSWORD (Compose/init), LOG_LEVEL, TEST_DATABASE_URL_* (M1), SYNC_MAX_CONCURRENT (M4).
+│   │                              # Each variable is added in the milestone that first reads it.
 │   └── README.md
 │
 └── workflow-engine-frontend/                 # TypeScript project, own package.json
@@ -906,6 +929,7 @@ Backend milestones (M1–M6) can be fully checked with curl and pytest before th
 | Signing secret: inbound, outbound or both? | Outbound only (`X-Webhook-Signature`). Inbound calls are authenticated by the hook token. One secret both ways would let receivers forge triggers. If inbound is required, add a **separate** inbound secret. |
 | In-flight runs when a tenant is suspended? | Frozen (not claimed), resume on reactivation |
 | Notification channel? | In-app only |
+| Poll token for a duplicate trigger? | **Open, decide before M4** (see §8). Must still give the caller a working token; `null` is not acceptable. Leading option: `HMAC-SHA256(POLL_TOKEN_SECRET, run_id)`. |
 
 ---
 
