@@ -3,7 +3,13 @@ import re
 
 import pytest
 
-from app.core.logging import HealthCheckAccessFilter, KeyValueFormatter, log_event
+from app.core.logging import (
+    HealthCheckAccessFilter,
+    HookTokenAccessFilter,
+    KeyValueFormatter,
+    configure_logging,
+    log_event,
+)
 
 LINE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z (?P<rest>.*)$")
 
@@ -79,3 +85,26 @@ def test_only_successful_health_checks_are_dropped(
     )
 
     assert HealthCheckAccessFilter().filter(record) is kept
+
+
+def test_hook_token_is_masked_in_access_lines() -> None:
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:1", "POST", "/hooks/t-1/s3cr3t-token/runs/r-9?mode=sync", "1.1", 202),
+        None,
+    )
+
+    assert HookTokenAccessFilter().filter(record) is True
+    assert "s3cr3t-token" not in record.getMessage()
+    assert "/hooks/t-1/***/runs/r-9?mode=sync" in record.getMessage()
+
+
+def test_http_client_request_lines_are_silenced() -> None:
+    configure_logging("DEBUG", component="test")
+
+    assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+    assert logging.getLogger("httpx").isEnabledFor(logging.WARNING)

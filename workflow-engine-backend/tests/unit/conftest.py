@@ -14,10 +14,19 @@ from app.core.config import Settings
 from app.main import create_app
 
 FRONTEND_ORIGIN = "http://localhost:5173"
+TEST_ADMIN_URL = (
+    "postgresql://neondb_owner:admin-pw@ep-test-1.eu.aws.neon.tech/neondb?sslmode=require"
+)
 
 
 def make_settings(**overrides: Any) -> Settings:
-    values: dict[str, Any] = {"cors_origins": [FRONTEND_ORIGIN], "log_level": "INFO"}
+    values: dict[str, Any] = {
+        "database_url": TEST_ADMIN_URL,
+        "jwt_secret": "x" * 32,
+        "poll_token_secret": "p" * 32,
+        "cors_origins": [FRONTEND_ORIGIN],
+        "log_level": "INFO",
+    }
     values.update(overrides)
     return Settings(_env_file=None, **values)
 

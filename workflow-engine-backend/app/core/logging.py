@@ -9,9 +9,14 @@ import logging
 import sys
 from datetime import UTC, datetime
 
+from app.core.redaction import mask_hook_token
+
 # Marks the handler installed here, so reconfiguring replaces it without touching others.
 _HANDLER_MARKER = "_workflow_engine_handler"
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+# httpx logs every request URL at INFO; outbound webhook URLs may carry credentials.
+# httpx2 arrives with LangGraph (via langsmith) and is preferred by Starlette's test client.
+_QUIET_LOGGERS = ("httpx", "httpcore", "httpx2", "httpcore2")
 _HEALTH_PATH = "/api/health"
 
 
@@ -66,6 +71,16 @@ class HealthCheckAccessFilter(logging.Filter):
         return not is_routine_check
 
 
+class HookTokenAccessFilter(logging.Filter):
+    """Masks the hook token in uvicorn access lines: it authenticates trigger callers."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            record.args = (args[0], args[1], mask_hook_token(args[2]), args[3], args[4])
+        return True
+
+
 def log_event(logger: logging.Logger, level: int, event: str, **fields: object) -> None:
     """Log one event. ``event`` is a stable dotted name; fields set to None are omitted."""
     logger.log(level, event, extra={"event_fields": fields})
@@ -88,6 +103,10 @@ def configure_logging(level: str, component: str) -> None:
         uvicorn_logger.handlers.clear()
         uvicorn_logger.propagate = True
 
+    for name in _QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
     access_logger = logging.getLogger("uvicorn.access")
-    if not any(isinstance(f, HealthCheckAccessFilter) for f in access_logger.filters):
-        access_logger.addFilter(HealthCheckAccessFilter())
+    for access_filter in (HealthCheckAccessFilter, HookTokenAccessFilter):
+        if not any(isinstance(f, access_filter) for f in access_logger.filters):
+            access_logger.addFilter(access_filter())

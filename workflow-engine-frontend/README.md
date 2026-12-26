@@ -1,6 +1,6 @@
 # workflow-engine-frontend
 
-React single-page app for the multi-tenant workflow engine. It is a pure client: every
+React single-page app for Nodify, the multi-tenant workflow orchestration platform. It is a pure client: every
 validation, permission and tenant check happens in the backend, and it talks to the
 backend only through `/api/*` using types generated from the backend's OpenAPI spec.
 
@@ -26,8 +26,17 @@ cp .env.example .env
 npm run dev               # http://localhost:5173 (fails if the port is taken)
 ```
 
-Open <http://localhost:5173>. It shows `API status: ok` when the backend is reachable and
-allows this origin, otherwise `API unreachable: …`. Stop it with `Ctrl+C`.
+Open <http://localhost:5173> and sign in. With the backend's demo seed, every account uses
+the password `Workflow-demo-1`:
+
+| Account | Lands on |
+|---|---|
+| `admin@greenfield.test`, `admin@acme.test` | Workflows (tenant admin) |
+| `reviewer1@greenfield.test`, `manager1@acme.test` | Tasks (member) |
+| `platform@demo.test` | Tenants (platform admin) |
+
+The API (port 8000) and the worker must be running; see the backend README. Stop the dev
+server with `Ctrl+C`.
 
 ## Scripts
 
@@ -51,10 +60,23 @@ and defaults to `http://localhost:8000`.
 
 ## Code layout
 
+Code is grouped by feature. Each feature has an `api.ts` with its TanStack Query hooks and
+one file per page.
+
 | Path | Responsibility |
 |---|---|
-| `src/api/client.ts` | The only `fetch` caller: base URL and mapping of errors to `ApiError` |
+| `src/api/client.ts` | The only `fetch` caller: base URL, session token, 401 handling, uploads, downloads and mapping errors to `ApiError` |
 | `src/api/schema.d.ts` | Generated API types; never edit by hand |
-| `src/api/hooks/` | TanStack Query hooks, one per server resource |
-| `src/pages/` | Route components |
-| `src/router.tsx` | Route table |
+| `src/api/types.ts` | Short aliases for the generated types |
+| `src/components/` | App shell (sidebar, role guards), shared UI controls and icons |
+| `src/features/auth/` | Login and the session query; signing in or out clears all cached tenant data |
+| `src/features/workflows/` | Workflow list and management, run history |
+| `src/features/builder/` | Workflow builder: React Flow canvas, step chooser, configuration panel with variable picker, versions |
+| `src/features/tasks/` | Task inbox, dynamic task forms, file uploads, notifications |
+| `src/features/admin/` | Users (with reassignment), task types, settings, audit log |
+| `src/features/platform/` | Tenant administration for platform admins |
+| `src/lib/utils.ts` | Formatting and error-to-field mapping |
+| `src/lib/theme.ts` | Light, dark or system theme; `index.html` applies the saved choice before first paint |
+| `src/router.tsx` | Route table; the builder is loaded on demand |
+
+Role guards only choose what to render. The API enforces every permission and tenant rule.

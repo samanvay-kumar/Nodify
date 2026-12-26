@@ -17,7 +17,8 @@ from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.logging import log_event
-from app.schemas.errors import ErrorBody, ErrorDetail, ErrorResponse
+from app.core.redaction import mask_hook_token
+from app.schemas.common import ErrorBody, ErrorDetail, ErrorResponse
 
 logger = logging.getLogger(__name__)
 
@@ -47,12 +48,14 @@ class AppError(Exception):
         code: str,
         message: str,
         details: Sequence[ErrorDetail] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = list(details or [])
+        self.headers = headers
 
 
 def error_response(
@@ -77,7 +80,7 @@ def register_error_handlers(app: FastAPI) -> None:
 
 
 def _handle_app_error(request: Request, exc: AppError) -> JSONResponse:
-    return error_response(exc.status_code, exc.code, exc.message, exc.details)
+    return error_response(exc.status_code, exc.code, exc.message, exc.details, exc.headers)
 
 
 def _handle_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -117,7 +120,7 @@ async def _catch_unhandled_errors(
             logging.ERROR,
             "request.unhandled_error",
             method=request.method,
-            path=request.url.path,
+            path=mask_hook_token(request.url.path),
             error_type=type(exc).__name__,
             where=_raise_location(exc),
             outcome="responded_500",

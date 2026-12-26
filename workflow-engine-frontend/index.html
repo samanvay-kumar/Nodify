@@ -3,7 +3,25 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Workflow Engine</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23047857'/%3E%3Cg transform='translate(4 4)' stroke='white' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 18V6l12 12V6'/%3E%3C/g%3E%3Cg transform='translate(4 4)' fill='white'%3E%3Ccircle cx='6' cy='18' r='2.4'/%3E%3Ccircle cx='6' cy='6' r='2.4'/%3E%3Ccircle cx='18' cy='18' r='2.4'/%3E%3Ccircle cx='18' cy='6' r='2.4'/%3E%3C/g%3E%3C/svg%3E"
+    />
+    <meta name="theme-color" content="#f6f9f8" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#090c0d" media="(prefers-color-scheme: dark)" />
+    <meta
+      name="description"
+      content="Nodify enables organisations to design, manage and execute internal workflows, coordinating human decisions and automated actions in one place."
+    />
+    <title>Nodify</title>
+    <script>
+      // Applies the saved theme before the first paint, so the page never flashes the wrong one.
+      (function () {
+        var saved = localStorage.getItem("workflow-engine.theme");
+        var dark = saved === "dark" || (saved !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.classList.toggle("dark", dark);
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -17,3 +17,15 @@ dist/
 
 # Runtime data
 uploads/
+Nodify_Architecture_Document.pdf
+.mypy_cache/
+.coverage
+htmlcov/
+*.log
+
+# Editors, OS and local tool settings
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+.claude/settings.local.json

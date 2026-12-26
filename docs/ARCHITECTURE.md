@@ -1,4 +1,4 @@
-# Workflow Engine — Architecture & Build Spec
+# Nodify — Architecture & Build Spec
 
 > Source of truth for the build. Section numbers like §1.3 refer to the original requirements brief, which is kept outside the repo.
 > Timeline: code complete by **Sunday 20 Dec 2026, night (IST)**.
@@ -8,7 +8,7 @@
 
 ## 1. Problem and users
 
-Organisations want routine processes (support tickets, onboarding, approvals) to run automatically when an event arrives, without writing integration code each time. This is a **multi-tenant workflow engine**, a small n8n/Zapier:
+Organisations want routine processes (support tickets, onboarding, approvals) to move from step to step without writing integration code each time, with automated actions and human decisions coordinated in one place. **Nodify** (*Design workflows. Orchestrate operations.*) is a **multi-tenant workflow orchestration platform** built on a workflow engine:
 
 - each organisation (tenant) builds its own workflows, either by hand on a canvas or with an AI assistant
 - an external system starts a workflow with an HTTP call
@@ -77,7 +77,7 @@ flowchart LR
 
 | Project | Contains | Runs as |
 |---|---|---|
-| `workflow-engine-backend/` (Python) | REST API, worker, engine, AI module, migrations, seed, tests | `api` (uvicorn :8000), `worker` (`python -m app.worker`, one or more), `db` (Postgres in Docker Compose) |
+| `workflow-engine-backend/` (Python) | REST API, worker, engine, AI module, migrations, seed, tests | `api` (uvicorn :8000), `worker` (`python -m app.worker`, one or more), Postgres on Neon |
 | `workflow-engine-frontend/` (TypeScript) | React SPA only | `web` (Vite :5173) |
 
 - Each project has its own dependencies, `.env.example`, README and tests. **Neither imports code from the other.**
@@ -95,15 +95,16 @@ flowchart LR
 | API types | `openapi-typescript` generates TS types from the backend's `/openapi.json` (`npm run gen:api`) |
 | Backend | Python 3.12 managed by `uv` (`uv.lock` committed), FastAPI (sync endpoints), Pydantic v2, pydantic-settings |
 | DB access | SQLAlchemy `>=2.0,<2.1` (sync, psycopg 3), Alembic migrations |
-| Database | PostgreSQL 16 with row-level security, hosted on **Neon** (decided in M0). Local Docker Compose Postgres is an optional alternative. |
+| Database | PostgreSQL 16 with row-level security, hosted on **Neon** (direct host, `sslmode=require`). |
 | Auth | JWT (PyJWT), bcrypt password hashes |
 | HTTP client | httpx (outbound webhook node) |
-| AI | Anthropic SDK with tool use for structured output. Model comes from `LLM_MODEL`. |
-| Tests | pytest. Unit tests are pure Python; integration tests run against the Compose Postgres. |
-| Local infra | Backend: Neon for Postgres; Docker Compose Postgres optional (api and worker run locally). Frontend: `npm run dev`. No app Dockerfiles: the brief asks for a local setup from the README. |
+| Uploads | python-multipart (FastAPI `UploadFile` for `POST /api/files`) |
+| AI (M8, approved change) | **LangGraph** orchestrates the AI Architect conversation (one stateful agent, §10). LLM provider chosen by `AI_PROVIDER` with failover in `AI_PROVIDER_ORDER`: **Groq** (default, `GROQ_MODEL=openai/gpt-oss-120b`), **Gemini** (`GEMINI_MODEL=gemini-3.8-flash`) or **NVIDIA** (approved Dec 2026; `NVIDIA_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b` on NVIDIA's OpenAI-compatible hosted API). All are called over REST with httpx using provider-native JSON-Schema output; no provider SDK. Fallback models (`*_FALLBACK_MODEL`, then the other providers in `AI_PROVIDER_ORDER` that have a key) take over on rate limits, timeouts and outages. |
+| Tests | pytest. Unit tests are pure Python; integration tests run against the `workflow_engine_test` database on Neon. |
+| Local infra | Backend: Postgres on Neon; api and worker run locally. Frontend: `npm run dev`. No app Dockerfiles: the brief asks for a local setup from the README. |
 | Lint | Backend: Ruff (dev dependency only). Frontend: ESLint with typescript-eslint. |
 
-No Redis, Celery, LangChain or extra frameworks.
+No Redis, Celery, LangChain chains, RAG, vector stores, MCP, LangSmith or extra frameworks. LangGraph (which brings `langchain-core` transitively) is used only for AI Architect conversations; the execution engine does not use it.
 
 **Version pins**: TypeScript is pinned to `5.9.3` because typescript-eslint and openapi-typescript don't support TypeScript 7. Other dependencies use compatible ranges, and both projects commit their lockfiles (`uv.lock`, `package-lock.json`). Frontend tests: none in M0 (lint, build and manual checks); reconsider in M7.
 
@@ -113,25 +114,25 @@ No Redis, Celery, LangChain or extra frameworks.
 
 ### Strategy: shared schema + forced RLS
 - Every tenant table has `tenant_id uuid NOT NULL`. RLS is **enabled and forced**.
-- The app connects as `wf_app`, which does not own the tables and has no `BYPASSRLS`.
+- The app connects as `wf_app`, which does not own the tables. **No role has `BYPASSRLS`**: the few legitimate cross-tenant paths (platform administration, the worker claim) go through **role-targeted RLS policies** that grant exactly the commands they need (decided in M1).
 - With no tenant set, the policy compares against `NULL`, so reads return **0 rows** and writes **fail**. This is the "fails safe" requirement.
 
 ### DB roles
 | Role | Used by | Privileges |
 |---|---|---|
-| `wf_owner` | Alembic migrations | Owns the schema |
-| `wf_app` | API tenant routes, including the tenant-deletion step | DML on tenant tables, subject to RLS |
+| `wf_owner` | Alembic migrations; owns every table and `claim_next_run()` | Creates the schema objects. Tables have RLS **forced**, so as a table owner it is still filtered: its only cross-tenant access is the role-targeted policies below, which back `claim_next_run()`. Its URL is used by migrations only, never by the API or worker. |
+| `wf_app` | API tenant routes, including the tenant-deletion step | DML on tenant tables, subject to RLS. On `tenants`: `SELECT`, `UPDATE`, `DELETE` (no `INSERT`). |
 | `wf_worker` | Worker process | Same DML grants as `wf_app` (subject to RLS), plus `EXECUTE` on `claim_next_run()` |
-| `wf_platform` | `/platform` routes (list, create, suspend tenants; create first admin) and login lookup by email. Owns `claim_next_run()`. | `BYPASSRLS`. **Never used for deletes.** Every statement names its target, e.g. `WHERE id = :tenant_id`. |
+| `wf_platform` | `/platform` routes (list, create, suspend tenants; create first admin) and login lookup by email | Cross-tenant access only through its role-targeted policies (below). **No `DELETE` anywhere.** Every statement names its target, e.g. `WHERE id = :tenant_id`. |
 
-**On Neon (default)** the four roles and both databases are set up in M1; connection URLs (`DATABASE_URL_*`, `TEST_DATABASE_URL_*`, direct endpoint, `sslmode=require`) live in the backend `.env`. Whether Neon's admin role can create a `BYPASSRLS` role and transfer database/schema ownership as below must be checked then.
-
-**With the optional local Docker Postgres**, roles are created in `db/init/01_roles.sql`, which is mounted into the Postgres container. Compose binds Postgres to **`127.0.0.1:5433`**, so it can't clash with a locally installed Postgres on 5432 and isn't reachable from other machines. pgAdmin connects to `localhost:5433`.
-
-- **Local Docker, created in M0** (Postgres runs init scripts only on an empty volume, so M1 must not need a volume reset): the four roles, the `workflow_engine` and `workflow_engine_test` databases (both owned by `wf_owner`), and `public` schema ownership for `wf_owner` in both, so migrations can create objects. `wf_app`, `wf_worker` and `wf_platform` get `USAGE` on the schema only. No tables, grants on tables, RLS policies or functions; those come from migrations in M1.
-- **Credentials** come from environment variables (backend `.env`, passed to the container by Compose). The init script reads them with psql's `\getenv` and fails if one is missing. `.env.example` holds only local-development placeholders, and `.env` is never committed.
-- **Integration tests** run against `workflow_engine_test`, never the dev database that holds seed data.
-- **Migration ownership (M1)**: `01_roles.sql` runs `GRANT wf_platform TO wf_owner`, so the migration (running as `wf_owner`) can make `wf_platform` the owner of `claim_next_run()`. Role membership doesn't pass on `BYPASSRLS`. Migrations grant table privileges to each role explicitly. `wf_app` has `DELETE` on `tenants` for the tenant-deletion step, and only the platform delete service may run that statement.
+**Setup on Neon** (direct host, not `-pooler`, with `sslmode=require`):
+- All four roles are created with plain SQL as the Neon project owner role (`neondb_owner`), by `scripts/db_bootstrap.py`. No roles are created in the Neon console, and **no ownership is transferred**: databases stay owned by `neondb_owner`, which grants `wf_owner` `USAGE, CREATE` on schema `public` and the other roles `USAGE`. Everything `wf_owner` then creates in migrations is owned by `wf_owner`.
+- Databases: `workflow_engine` (development) and `workflow_engine_test` (integration tests only, never real data).
+- **One configured URL**: `DATABASE_URL` is the `neondb_owner` URI exactly as copied from the Neon dashboard (backend `.env`, never committed). `postgresql://` and `postgresql+psycopg://` are accepted and normalised to `postgresql+psycopg://`. A `-pooler` host is replaced by the direct host (remove `-pooler` from the hostname), and the API logs that once at startup without the URL.
+- **Derived role URLs** (pure functions in `app/core/config.py`): each role connects with the same host and query parameters, as itself, to `workflow_engine`, or to `workflow_engine_test` for tests. Its password is `hex(HMAC-SHA256(key = owner password, msg = role name))`. `scripts/db_bootstrap.py apply` uses the same derivation to create or re-password the roles, so after rotating the owner password, re-running `apply` (and restarting the processes) keeps everything working.
+- **Optional overrides**: `DATABASE_URL_OWNER`, `_APP`, `_WORKER`, `_PLATFORM` and the matching `TEST_DATABASE_URL_*` replace a derived URL when set. Roles are shared by both databases, so a role's test URL must keep its dev password.
+- Derived URLs and passwords are held as `SecretStr` and never logged, printed or included in error messages; settings validation errors omit input values.
+- Migrations grant table privileges to each role explicitly. Only the platform delete service runs `DELETE` on `tenants`, as `wf_app`.
 
 ### Policy (applied to every tenant table in a migration)
 ```sql
@@ -142,6 +143,25 @@ CREATE POLICY tenant_isolation ON workflows
   WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
 -- tenants table: same policy, but on id instead of tenant_id
 ```
+
+**Role-targeted policies** (permissive, so they are OR-ed with `tenant_isolation`; each also needs the matching table grant):
+
+| Table | `TO wf_platform` | `TO wf_owner` |
+|---|---|---|
+| `tenants` | `SELECT`, `INSERT`, `UPDATE` | `SELECT` |
+| `users` | `SELECT`, `INSERT` | none |
+| `audit_logs` | `INSERT` only | none |
+| `workflow_runs` | none | `SELECT`, `UPDATE` |
+
+```sql
+CREATE POLICY platform_select ON tenants FOR SELECT TO wf_platform USING (true);
+CREATE POLICY owner_claim_select ON workflow_runs FOR SELECT TO wf_owner USING (true);
+-- ... one policy per (table, command, role) in the table above
+```
+
+- No `DELETE` policy exists for `wf_platform` or `wf_owner`, so neither can delete tenant rows even by mistake.
+- `audit_logs` has no `SELECT` policy for `wf_platform`, so its inserts must not use `RETURNING` (Postgres checks `RETURNING` rows against `SELECT` policies). Ids and timestamps are supplied by the insert itself.
+- `claim_next_run()` is `SECURITY DEFINER` and owned by `wf_owner`, so it runs under the `wf_owner` policies: it can see and update any tenant's runs and read `tenants.status`, and nothing else. `EXECUTE` is revoked from `PUBLIC` and granted only to `wf_worker`.
 
 ### Tenant context propagation
 
@@ -176,8 +196,10 @@ sequenceDiagram
 ### Audit log
 Every **business write** (a change to a tenant's users, settings, task types, workflows, versions, runs, tasks or files) adds an `audit_logs` row in the same transaction: tenant, actor, action, entity, id, changed fields and timestamp. Admins can filter by entity, actor and date range.
 
-- ORM writes are captured by a SQLAlchemy `before_flush` hook.
-- Direct SQL that creates or changes a business entity calls `audit(session, ...)` explicitly. The main one is the trigger's `INSERT ... ON CONFLICT` for runs.
+- ORM writes are captured by a SQLAlchemy `after_flush` hook in `app/core/audit.py` (M3). `after_flush` rather than `before_flush`, so a new tenant's row is inserted before its first audit row; `commit()` flushes again until the session is clean, so the audit rows commit in the same transaction.
+- Direct SQL that creates or changes a business entity calls `audit(session, ...)` explicitly. The main ones are the trigger's `INSERT ... ON CONFLICT` for runs and the worker's fenced run updates.
+- Each session names its actor with `set_actor(session, Actor(...))`. An audited write in a session with no actor raises instead of leaving an unattributed change.
+- Large run data (`context`, `input_payload`, node `input`/`output`, `form_schema`) is recorded as `"<updated>"`: it is already kept on the row itself.
 - **Not audited** (bookkeeping, not write actions): `rate_counters` increments, claim/lease columns, and `audit_logs` itself. Auditing these would write one log row per trigger call and bury the real history.
 - **Redacted** from `changes`: `password_hash`, `signing_secret`, and sensitive webhook header values.
 
@@ -189,7 +211,7 @@ Every **business write** (a change to a tenant's users, settings, task types, wo
 | Worker (node results, task creation) | `worker` | null |
 | Task decision | `user` | the assignee |
 
-Deleting a tenant removes its audit log along with its other data, as the brief requires.
+Deleting a tenant removes its audit log along with its other data, as the brief requires. The deletion itself is recorded only in the runtime log (`tenant.deleted tenant_id=… platform_admin_id=…`); see §15.
 
 ### Tenant settings
 | Setting | Used for |
@@ -279,7 +301,6 @@ erDiagram
         text current_node_id
         jsonb output "last executed node output"
         jsonb error
-        text poll_token_hash "external status polling"
         timestamptz next_attempt_at
         timestamptz locked_until
         uuid lease_token "current claim"
@@ -311,6 +332,8 @@ erDiagram
         text title "rendered from the node's title template at creation"
         text status "open completed rejected"
         jsonb form_schema "snapshot of task type fields"
+        text instructions "rendered reviewer instructions (M7, migration 0004)"
+        jsonb context "rendered labelled values [{label, value}] (M7, migration 0004)"
         jsonb form_data
         uuid decided_by FK
         timestamptz created_at
@@ -352,7 +375,9 @@ erDiagram
         uuid created_by FK
         jsonb messages
         jsonb last_proposal
+        int revision
         timestamptz created_at
+        timestamptz updated_at
     }
     RATE_COUNTERS {
         uuid tenant_id PK "TENANT"
@@ -372,7 +397,7 @@ erDiagram
 
 `jsonb` columns default to `'{}'` where they are NOT NULL.
 
-`PLATFORM_ADMINS (id, email, password_hash)` sits outside tenancy, has no RLS, and is only reachable from `wf_platform`.
+`PLATFORM_ADMINS (id, email, password_hash)` sits outside tenancy and has no RLS; only `wf_platform` is granted access to it.
 
 ### Indexes
 | Table | Index | Why |
@@ -485,6 +510,7 @@ flowchart LR
 |---|---|
 | Publish v2 / roll back | Only new runs use the new live version. Queued and paused runs finish on the version they started with. |
 | Archive | New triggers get 423. Existing queued and paused runs still finish. |
+| Restore (M7) | `POST /api/workflows/{id}/restore` sets the workflow `active` again. The live version is unchanged, so the start URL runs the version that was live when it was archived; a never-published workflow stays unpublished (423 `workflow_unpublished`). Audited like any workflow change. |
 | Delete | 409 while any run is queued, running or paused. Otherwise cascades to versions, runs, node runs and tasks. |
 | Deactivate assignee | Their open tasks go to "Needs reassignment". The run stays paused until an admin reassigns. |
 | Suspend tenant | Logins and triggers rejected. The worker skips its runs until reactivated. |
@@ -517,7 +543,7 @@ stateDiagram-v2
 ```mermaid
 flowchart TD
     A["claim_next_run()"] --> B{"run claimed?"}
-    B -- no --> S["sleep 0.5s"] --> A
+    B -- no --> S["sleep 1s"] --> A
     B -- yes --> C["set tenant scope<br/>load version graph + context"]
     C --> D["execute handler for current node"]
     D --> E{"result"}
@@ -533,23 +559,29 @@ flowchart TD
 ```
 
 ```sql
--- owned by wf_platform (BYPASSRLS). Only wf_worker may execute it.
+-- owned by wf_owner and SECURITY DEFINER: it runs under the role-targeted policies
+-- TO wf_owner on workflow_runs (SELECT, UPDATE) and tenants (SELECT). Only wf_worker may execute it.
+-- `recovered` (migration 0002, M3) is true when the run was `running` with an expired lease,
+-- so the worker can log the recovery; only the claim can tell, since it overwrites that state.
 CREATE FUNCTION public.claim_next_run(lease_seconds int)
-RETURNS TABLE (run_id uuid, tenant_id uuid, lease_token uuid)
+RETURNS TABLE (run_id uuid, tenant_id uuid, lease_token uuid, recovered boolean)
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+  WITH picked AS (
+    SELECT wr.id, wr.status = 'running' AS recovered
+      FROM public.workflow_runs wr
+      JOIN public.tenants t ON t.id = wr.tenant_id AND t.status = 'active'
+     WHERE (wr.status = 'queued'  AND wr.next_attempt_at <= now())
+        OR (wr.status = 'running' AND wr.locked_until   <  now())
+     ORDER BY wr.next_attempt_at
+     FOR UPDATE OF wr SKIP LOCKED
+     LIMIT 1)
   UPDATE public.workflow_runs r
      SET status = 'running',
          locked_until = now() + make_interval(secs => lease_seconds),
          lease_token = gen_random_uuid()
-   WHERE r.id = (
-     SELECT wr.id FROM public.workflow_runs wr
-       JOIN public.tenants t ON t.id = wr.tenant_id AND t.status = 'active'
-      WHERE (wr.status = 'queued'  AND wr.next_attempt_at <= now())
-         OR (wr.status = 'running' AND wr.locked_until   <  now())
-      ORDER BY wr.next_attempt_at
-      FOR UPDATE OF wr SKIP LOCKED
-      LIMIT 1)
-  RETURNING r.id, r.tenant_id, r.lease_token;
+    FROM picked
+   WHERE r.id = picked.id
+  RETURNING r.id, r.tenant_id, r.lease_token, picked.recovered;
 $$;
 REVOKE ALL ON FUNCTION public.claim_next_run(int) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.claim_next_run(int) TO wf_worker;
@@ -559,9 +591,11 @@ GRANT EXECUTE ON FUNCTION public.claim_next_run(int) TO wf_worker;
 - `templates.py`: `render(value, context)` and `resolve(path, context)`. Pure.
 - `conditions.py`: `evaluate(expr, context) -> bool`. Pure.
 - `graph.py`: Pydantic graph models and `validate_graph(graph, tenant_catalogue) -> list[ValidationError]`. Pure apart from the catalogue passed in.
-- `traversal.py`: `next_node(graph, node_id, handle) -> str | None`. Pure.
-- `handlers/`: `condition.py` (pure), `webhook.py` (httpx; signs requests with `X-Webhook-Signature`), `task.py` (resolves the assignee and returns a `pause` result). Each returns `StepResult(kind=advance|pause|retry|fail, handle, output, error)`.
-- `runner.py`: `execute_run(session, run)` applies results to the DB in the loop above. It is the only engine module that touches the DB.
+- `traversal.py`: `next_node(graph, node_id, handle) -> str | None`, plus `decide_transition` / `after_decision`, the one place that turns a step result or task decision into the run's next move. Pure; shared by `simulate` and the runner.
+- `steps.py`: the handler contract: `StepResult(kind=advance|pause|retry|fail, handle, output, error, input, attempts, retry_in_seconds, task)` and `StepEnv` (run id, signing secret, attempt number, HTTP sender, user lookup), so handlers never reach the DB or network directly.
+- `handlers/`: `condition.py` (pure), `webhook.py` (httpx; signs requests with `X-Webhook-Signature`), `task.py` (resolves the assignee and returns a `pause` result). `handlers/__init__.py` dispatches by node type.
+- `runner.py`: `execute_run(worker_db, claim, http)` applies results to the DB in the loop above. It is the only engine module that touches the DB. A handler exception fails the run (it is not left to be reclaimed forever).
+- The worker (`app/worker/loop.py`) claims, logs recovered claims, and calls `execute_run`; `python -m app.worker` adds signal handling. Idle polling is every 1s (to limit Neon compute) and is not logged.
 - `simulate.py`: `simulate(graph, payload, task_decisions, http_stub)` runs a whole graph in memory. Unit tests use it.
 
 The engine never imports FastAPI and never calls the LLM.
@@ -579,6 +613,7 @@ The engine never imports FastAPI and never calls the LLM.
 - Static assignee (`user_id`), or dynamic (`template` resolving to a user id or email). A dynamic assignee is checked at run time: active and in this tenant, otherwise the node fails.
 - Creating the task, the notification, the `waiting` node_run and setting the run to `paused` happen in **one transaction**.
 - The task stores `title` (M5): the node's `title` template rendered once at creation, so the inbox never re-renders it.
+- Optional reviewer brief (M7): the task config may carry `instructions` (template text, up to 4,000 characters) and `context`, a list of up to 20 `{ "label", "value" }` pairs where `value` is a template. Both are rendered once when the task opens (text capped at 2,000 characters) and stored on the task as `instructions` and `context`. The reviewer sees only these values, never the run's payload or other nodes' outputs. Their templates are checked by the same reference rules as every other template. Older configs and tasks have empty defaults.
 - The task stores `form_schema`, a copy of the task type's fields at creation. The form is shown and validated against that copy, so editing a task type later never breaks open tasks.
 - **Decision**: in one transaction, close the task, record the decision and fields as the node output, and mark the node_run `success`. Then:
   - if the chosen handle has an edge, set `current_node_id` to it and the run to `queued`;
@@ -650,11 +685,13 @@ sequenceDiagram
 
 **Payload hash (M4)**: `payload_hash` is the SHA-256 hex digest of canonical JSON, `json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` encoded as UTF-8. Key order and whitespace therefore never cause a false 409.
 
-**Poll token on a duplicate trigger (M4, open requirement)**: a duplicate trigger that returns the existing run must still give the caller a **working** poll token. Returning `null` fails exactly when it matters: the caller is retrying because the original response was lost. Leading option: derive the token as `HMAC-SHA256(POLL_TOKEN_SECRET, run_id)` instead of storing a random token's hash, so it can be re-issued. Decide before building M4.
+**Poll token (decided, M4)**: `poll_token = base64url(HMAC-SHA256(POLL_TOKEN_SECRET, run_id))` without padding. Nothing is stored (`workflow_runs.poll_token_hash` was dropped in migration 0003), so a duplicate trigger returns the **same working token**: the caller is often retrying because the original response was lost. The status route recomputes and compares in constant time. Rotating `POLL_TOKEN_SECRET` invalidates every outstanding token.
 
 **Sync mode**: returns the final result (200) when the run ends within `SYNC_WAIT_SECONDS`. A run that pauses at a task, or is still running at the deadline, returns 202 with `status: paused|running` and the polling details. It is never presented as a final result. Callers who expect human steps should use async.
 
-**Sync wait cap (M4)**: endpoints are sync, so each waiting sync call holds one threadpool thread for up to `SYNC_WAIT_SECONDS`. A semaphore caps concurrent sync waits at `SYNC_MAX_CONCURRENT` (default 20). When it's full, the trigger still stores the run and returns 202 immediately, the same as a sync call that didn't finish in time, so sync callers can't starve the API.
+**Sync wait cap (decided, M4)**: endpoints are sync, so each waiting sync call holds one threadpool thread for up to `SYNC_WAIT_SECONDS`. A per-process semaphore caps concurrent sync waits at `SYNC_MAX_CONCURRENT` (default 20). When it's full, the trigger still stores the run and returns 202 immediately (logged as `trigger.sync_wait_skipped`), the same as a sync call that didn't finish in time, so sync callers can't starve the API. A sync run that pauses returns 202 at once rather than waiting out the deadline.
+
+**Other M4 details**: `mode` defaults to `async`. The 423 codes are `tenant_suspended`, `workflow_archived` and `workflow_unpublished`; 409 is `idempotency_conflict`; 429 is `rate_limited` with `Retry-After` (seconds to the next minute window). A rejected trigger rolls back its rate-counter increment. The access-log filter and the unhandled-error log mask the hook token (`/hooks/<tenant>/***/...`), and httpx's own request logging is silenced because outbound webhook URLs may carry credentials.
 
 **Scaling (1 lakh calls at once):** the trigger does only a rate-limit check plus one insert, so it stays cheap. Excess traffic gets 429 per tenant. Runs wait in Postgres, and workers scale out because `SKIP LOCKED` stops two workers claiming the same run. Next steps are a broker with an outbox, and partitioning the run tables. Actual throughput needs a load test.
 
@@ -683,11 +720,11 @@ flowchart LR
 |---|---|
 | Base URL | Frontend reads `VITE_API_BASE_URL` (default `http://localhost:8000`). All app routes live under `/api`. Trigger routes `/hooks/*` are for external callers, not the frontend. |
 | CORS | Backend allows only origins in `CORS_ORIGINS` (default `http://localhost:5173`), with `Authorization` and `Content-Type` headers. |
-| Auth | `POST /api/auth/login` returns `{ access_token, user }`. It is the **one login endpoint** for tenant users and platform admins (M1). The JWT carries `typ: "tenant" \| "platform"`. Tenant tokens carry `user_id` and `tenant_id`. Platform tokens carry the platform admin id and no `tenant_id`, and are accepted **only** on `/api/platform/*`; tenant tokens are rejected there. Login has no tenant input, so `users.email` is unique across all tenants. The frontend keeps the token in memory plus `sessionStorage` and sends it as `Authorization: Bearer`. A 401 sends the user back to `/login`. No cookies, so no CSRF handling is needed. |
+| Auth | `POST /api/auth/login` returns `{ access_token, user }`. It is the **one login endpoint** for tenant users and platform admins (M1). The JWT carries `typ: "tenant" \| "platform"`. Tenant tokens carry `user_id` and `tenant_id`. Platform tokens carry the platform admin id and no `tenant_id`, and are accepted **only** on `/api/platform/*` and `GET /api/auth/me`; tenant tokens are rejected on `/api/platform/*`. `GET /api/auth/me` returns the caller for either token kind (`kind: "tenant_user" | "platform_admin"`), so the client can restore a session after a reload (M1). Login has no tenant input, so `users.email` is unique across all tenants. The frontend keeps the token in memory plus `sessionStorage` and sends it as `Authorization: Bearer`. A 401 sends the user back to `/login`. No cookies, so no CSRF handling is needed. |
 | Types | The backend's Pydantic schemas are the single definition. The frontend regenerates `src/api/schema.d.ts` from `/openapi.json` whenever the API changes. Don't hand-write duplicate types. |
 | Errors | Every non-2xx response uses the shared error shape below. The frontend shows `message` and maps `details` to form fields. |
 | Links | The backend stores relative links in notifications (`/tasks/{id}`). The frontend router resolves them. The backend never needs the frontend's URL. |
-| Files | Upload with `POST /api/files` (multipart), then send the returned id in the task form. Downloads go through `GET /api/files/{id}` with the token. |
+| Files | Upload with `POST /api/files` (multipart), then send the returned id in the task form. Downloads go through `GET /api/files/{id}` with the token; CORS exposes `Content-Disposition` so the client can keep the original filename. |
 | Versioning | One API version for v1. Breaking changes mean regenerating the types and fixing compile errors in the same commit. |
 
 ### 9.2 Endpoints
@@ -703,7 +740,7 @@ All errors use this shape: `{ "error": { "code": "string", "message": "string", 
 **1. Trigger** `POST /hooks/{tenant_id}/{hook_token}?mode=async|sync`
 - Headers: `Content-Type: application/json`, optional `Idempotency-Key`
 - Body: any JSON object, available as `{{trigger.payload.*}}`
-- `202` (async, or sync that paused or timed out): `{ "run_id", "status", "status_url", "poll_token" }`. `poll_token` is random, shown once, and stored hashed on the run.
+- `202` (async, or sync that paused, timed out or found the sync-wait cap full): `{ "run_id", "status", "status_url", "poll_token" }`. `poll_token` is derived from the run id with `POLL_TOKEN_SECRET` (§8), so a duplicate trigger returns the same token; nothing is stored.
 - `200` (sync, finished): `{ "run_id", "status": "success|failed", "output", "error" }`
 - Errors: `404` unknown hook (or another tenant's) · `409` idempotency key reused with a different payload · `422` body not a JSON object · `423` tenant suspended or workflow archived/unpublished · `429` rate limit
 
@@ -713,7 +750,7 @@ All errors use this shape: `{ "error": { "code": "string", "message": "string", 
 - Errors: `403` not the assignee · `404` not found or other tenant · `409` task already closed · `422` field validation (per-field details)
 
 **3. Run status**
-- **External callers**: `GET /hooks/{tenant_id}/{hook_token}/runs/{run_id}` with the header `X-Poll-Token: <poll_token>`. The server checks together that the tenant matches, the hook token's workflow is the run's workflow, and the token hash matches.
+- **External callers**: `GET /hooks/{tenant_id}/{hook_token}/runs/{run_id}` with the header `X-Poll-Token: <poll_token>`. The server checks together that the tenant matches, the hook token's workflow is the run's workflow, and the poll token matches the HMAC of the run id.
   - `200`: `{ "run_id", "status", "output", "error", "created_at", "finished_at" }`. Step history is never exposed externally.
 - **UI**: `GET /api/runs/{run_id}` (session, tenant users)
   - `200`: `{ "id", "workflow_id", "version_no", "status", "input_payload", "output", "error", "created_at", "finished_at", "steps": [ { "seq", "node_id", "node_type", "status", "input" (redacted), "output", "attempts", "error", "started_at", "finished_at" } ] }`
@@ -728,53 +765,111 @@ All errors use this shape: `{ "error": { "code": "string", "message": "string", 
 | Settings | `GET/PATCH /api/settings` (timezone, signing secret, rate limit) |
 | Users | `GET/POST /api/users`, `PATCH /api/users/{id}`, `POST /api/users/{id}/deactivate` |
 | Task types | `GET/POST /api/task-types`, `PATCH/DELETE /api/task-types/{id}` |
-| Workflows | `GET/POST /api/workflows`, `GET/PATCH/DELETE /api/workflows/{id}`, `POST .../duplicate`, `POST .../archive`, `PUT .../draft`, `POST .../validate`, `POST .../publish`, `GET .../versions`, `POST .../rollback {version_id}` |
-| Runs | `GET /api/workflows/{id}/runs?status=&page=`, `GET /api/runs/{id}` |
+| Overview | `GET /api/overview` (admin landing page, M7) |
+| Workflows | `GET/POST /api/workflows`, `GET/PATCH/DELETE /api/workflows/{id}`, `POST .../duplicate`, `POST .../archive`, `POST .../restore`, `PUT .../draft`, `POST .../validate`, `POST .../publish`, `GET .../versions`, `POST .../rollback {version_id}` |
+| Runs | `GET /api/workflows/{id}/runs?status=&page=`, `POST /api/workflows/{id}/runs` (manual run, below), `GET /api/runs/{id}` |
 | Tasks | `GET /api/tasks?mine=true&status=open`, `GET /api/tasks/{id}`, `POST .../complete`, `POST .../reassign`, `GET /api/tasks/needs-reassignment` |
 | Files | `POST /api/files` (multipart), `GET /api/files/{id}` (tenant-checked) |
 | Notifications | `GET /api/notifications`, `POST /api/notifications/{id}/read` |
 | Audit | `GET /api/audit-logs?entity=&actor_type=&actor_id=&from=&to=` |
-| AI | `POST /api/ai/sessions {workflow_id}`, `POST /api/ai/sessions/{id}/messages`, `POST /api/ai/sessions/{id}/accept`, `DELETE /api/ai/sessions/{id}` (discard) |
+| AI | `GET /api/ai/status`, `POST /api/ai/sessions`, `GET /api/ai/sessions/{id}`, `POST /api/ai/sessions/{id}/messages`, `POST /api/ai/sessions/{id}/accept`, `DELETE /api/ai/sessions/{id}` (discard). Admin only; details in §10. |
 | Dev only | `POST /mock/{name}?fail_first=N` echo receiver for demos |
+
+**M5 contract notes**
+- Roles: every tenant route needs a tenant token. Admin-only: settings, user changes, task types, workflows, runs, audit, reassignment, `GET /api/tasks?mine=false`. Any tenant user: `GET /api/users` (task forms have user pickers), own tasks and notifications, file upload and download.
+- `GET /api/settings` returns `signing_secret_masked` (last 4 characters). `PATCH /api/settings` with `rotate_signing_secret: true` returns the new `signing_secret` in that response only.
+- `PUT /api/workflows/{id}/draft` saves any JSON object and returns `{ workflow, issues }`; `POST .../publish` returns 422 `invalid_graph` with one detail per issue. New workflows start with a draft holding a single trigger node.
+- Workflow responses include `hook_path` (`/hooks/{tenant_id}/{hook_token}`) for the builder's webhook URL.
+- `VersionOut.graph` is typed with the engine's `Graph` model (OpenAPI components `Graph`, `TriggerNode`, `ConditionNode`, `WebhookNode`, `TaskNode`, …), so the frontend's node and config types are generated. `draft_graph` and `PUT .../draft` stay an untyped object, because drafts may be incomplete; the builder edits drafts using the generated `Graph` types.
+- Task decisions: `complete` enforces required fields; `reject` checks the types of whatever fields are sent but requires none. Error codes: 403 `not_assignee`, 409 `task_closed` or `run_not_waiting`.
+- Deleting a task type returns 409 `task_type_in_use` while tasks or a live version reference it. Users cannot change their own role or deactivate themselves (409 `self_lockout`). Emails are unique across users and platform admins (409 `email_taken`).
+- `POST /api/files` takes `multipart/form-data` with a `file` field (FastAPI `UploadFile`), capped at 10 MB (413). A request without the field, including a non-multipart body, is a 422 `validation_error` on `file`. Files are stored at `UPLOAD_DIR/{tenant_id}/{file_id}` under a sanitised base name.
+- **Manual run (M7, approved)** `POST /api/workflows/{id}/runs` (admin session, optional `Idempotency-Key` header), body `{ "payload": { ... } }`. It starts the **live** version through the same trigger service as `/hooks/...`: tenant and workflow checks, the per-tenant rate limit, idempotency on (tenant, workflow, key), the committed queued run and its audit entry, whose actor is the signed-in user. Runs are always async. `202`: `{ "run_id", "status", "version_no", "created" }` (`created: false` when the key matched an earlier run). No hook token or poll token is returned; the UI follows the run with `GET /api/runs/{id}`. Errors as the trigger: `404` unknown or other-tenant workflow · `409` key reused with a different payload · `423` `workflow_unpublished` / `workflow_archived` · `429` rate limit. The builder and the workflow list send one key per submission and reuse it when that submission is retried.
+- **Condition explanation (approved, additive)** Each step in `GET /api/runs/{id}` carries `explanation`, null except for a finished condition step. It is computed on read by `conditions.explain` from the step's recorded `input` (the rule tree with every template already resolved to the value the run compared) and `output.result`: `{ logic, result, rules: [ { left, op, right, result } | group ] }`, nested as authored. Rules are re-compared with the engine's own `compare` in the same short-circuit order; a rule the evaluator never reached has `result: null`. Recorded values are never rendered again. If the replay does not reproduce the recorded result, `explanation` is null. Nothing new is persisted, and it holds no data the step's `input` does not already expose.
+- **Product experience (M7, approved)**, read-only additions plus restore; no new tables:
+  - `GET /api/overview` (admin, `getOverview`): workflow totals (all, published, archived), run counts by status, open tasks and tasks needing reassignment, seven days of activity bucketed in the tenant's timezone, and the eight most recent runs. Every number is one aggregate query under RLS.
+  - `GET /api/workflows` items add `runs` (`total`, `success`, `failed`, `paused`, `active`) and `last_run` (`id`, `status`, `created_at`), computed in two grouped queries for the whole list.
+  - `POST /api/workflows/{id}/restore` (admin, `restoreWorkflow`): see the lifecycle table in §7. Restoring an active workflow is a no-op.
+  - Run summaries and details add `source`: `manual` (the Run button) or `http` (the start URL), read from the run's creation audit entry; `null` when no entry exists.
+  - Task summaries add `workflow_id`, `workflow_name` and `context`; task details add `instructions`, `decided_by_name` and `outcomes`: for `complete` and `reject`, the label of the step that follows in the run's pinned version, or `null` when the run ends there. Members still see only their own tasks.
+  - Validation messages name steps by id (stable for tools and M8); the builder replaces each id with the step's label when it shows them.
+- `/mock/{name}`: the first `fail_first` calls carrying the same `X-Idempotency-Key` (one webhook node of one run) return 503, later ones 200; counters are in memory.
 
 ---
 
-## 10. AI-assisted creation
+## 10. AI-assisted creation (AI Architect, M8)
+
+AI Architect turns a plain-English description into a workflow proposal through conversation. It asks for missing business decisions, shows the proposal on the canvas, applies requested changes and saves an accepted proposal as an **unpublished draft**. Publishing stays a separate human action in the builder, and nothing in AI Architect runs a workflow.
 
 ```mermaid
 sequenceDiagram
     participant U as Tenant admin
     participant API as /api/ai
-    participant CB as Context builder, tenant scoped
-    participant LLM as LLM
+    participant S as ai_service
+    participant G as LangGraph agent
+    participant LLM as Groq or Gemini
     participant V as validate_graph()
 
-    U->>API: describe the automation in plain English
-    API->>CB: load users + task types under RLS
-    CB-->>API: tenant catalogue
-    API->>LLM: system prompt + catalogue + node schema + chat history
-    alt details missing
-        LLM-->>API: ask_clarifying_question
-        API-->>U: question
-    else enough detail
-        LLM-->>API: propose_workflow with full graph JSON
-        API->>V: same validator as the manual builder
-        alt invalid
-            API->>LLM: validation errors, one repair attempt (optional)
-        end
-        API-->>U: preview on canvas, or a clear error
+    U->>API: message
+    API->>S: send_message (admin, own session)
+    S->>G: invoke(request, load, store)
+    G->>S: load_context: session, users + task types under RLS, then commit
+    G->>LLM: system prompt + catalogue + spec + history + previous proposal
+    LLM-->>G: clarification | proposal | unsupported (JSON Schema)
+    G->>V: proposal graph, same validator and catalogue as publishing
+    alt invalid or malformed
+        G->>LLM: exact problems, one repair call
+        G->>V: validate again
     end
-    U->>API: accept saves as draft only
-    U->>API: publish is a separate click and re-validates
+    G->>S: store_proposal: append turn, keep last valid proposal (revision check)
+    API-->>U: conversation + latest valid proposal
+    U->>API: accept: revalidate against the current catalogue, create draft
+    U->>U: open the builder, review, publish
 ```
 
-- **Tools** (`tool_choice: any`): `ask_clarifying_question {question, options?}` and `propose_workflow {summary, graph}`. The graph's JSON schema comes from the same Pydantic models.
-- **Context it gets**: users (id, name, email, role), task types (id, name, fields) and the node/operator spec. **Never**: secrets, run payloads, other tenants, SQL, publish actions.
-- **Prompt rules**: ask instead of guessing (assignee, task type, URLs, field mappings); only use ids from the catalogue; return a complete graph with positions.
-- A proposal lives only in `ai_sessions.last_proposal` until it is accepted.
-- **Accept** re-validates the proposal against the **current** catalogue (users and task types may have changed since the preview). If it's valid, it replaces the draft; if not, it returns 422 and the draft is untouched. Accept never uses the relaxed manual-draft path. Publishing is a separate click and validates again.
-- **Modify**: the user sends another message. History lives in `ai_sessions.messages`, so the model gets the history plus the last proposal.
-- **Discard**: `DELETE /api/ai/sessions/{id}` drops the session and proposal. The draft and live version are unchanged.
+### Agent (`app/ai/agent.py`)
+One LangGraph `StateGraph`, compiled once at import and invoked per message:
+
+| Node | Does |
+|---|---|
+| `load_context` | Loads the session (owner and tenant checked), the tenant catalogue and history through the service's callback, then **commits**, so no transaction is open during the model call. |
+| `generate_response` | One model call with the system prompt, the last 24 messages and the new request. |
+| `validate_proposal` | Parses the reply with Pydantic (`ModelReply`). For a proposal: converts it to the stored graph shape (`to_graph`), lays it out and runs `validate_graph()` with the tenant catalogue, plus "at least one step after the trigger". Each rejected generation logs one `ai.validation_failed` line with its stage and first field path. |
+| `repair_proposal` | Sends the exact problems back once, with field paths in the reply's own shape (`graph.nodes.2.task.title`), after the rejected reply, so the model fixes only those points. An empty, cut-off or non-JSON reply instead gets a short "answer again" instruction and no fake assistant turn. The model fixes technical errors or asks a clarification when a business decision is missing. |
+| `store_proposal` | Appends the user and assistant messages. Only a valid proposal replaces `last_proposal`; after a failed repair the turn is stored as `invalid` with its problems (kept for diagnosis, not shown in the chat) and the previous proposal is kept. The chat message says whether a previous proposal exists; the page offers **Try again**, which sends a short retry message because the conversation already holds the request and answers. |
+
+Routing is deterministic: `validate_proposal` goes to `store_proposal` when there are no problems or two generations were made, otherwise to `repair_proposal`. A turn makes one model call, at most two. Accept, discard and publish make none. Dependencies (provider, `load`, `store`) arrive through LangGraph's runtime context, so the agent holds no database session and the services keep all database access. There is no checkpointer: Postgres (`ai_sessions`) is the only state store.
+
+### Structured output
+- The model returns one JSON object: `clarification {message, questions[{field, question, options[]}]}`, `proposal {message, name, summary, graph}` or `unsupported {message}`.
+- **Model-facing shape (approved change, Dec 2026).** The reply schema is closed: every object lists all its keys as required with `additionalProperties: false`, which keeps the contract unambiguous and also satisfies Groq's strict mode. Each node has `id`, `type`, `label` and one config section named after its type (`condition`, `webhook` or `task`; the others null). Free-form maps become lists (`headers` and `body` as `[{name, value}]`), and conditions are `rules` plus one level of `groups`, which needs no recursive schema. Task form and user ids are enums of the tenant's ids, so the decoder cannot produce an invented id. `to_graph()` converts the reply into the canonical graph and `from_graph()` shows a stored proposal back in the reply shape; the engine's `Graph` model and `validate_graph()` remain the only workflow rules. Webhook bodies from AI are flat JSON objects; deeper bodies and deeper condition nesting are edited in the builder. Positions are not requested: a deterministic left-to-right layout (column = longest path from the trigger; rows by branch, true/complete above false/reject; parents centred on their branches) places every node without overlaps.
+- Providers (`app/ai/providers.py`): Groq chat completions with `response_format: json_schema` in best-effort mode (`GROQ_STRICT_OUTPUT=true` turns on strict mode; in a Dec 2026 sample with gpt-oss-20b every strict call still failed Groq's schema check, against 1 in 4 best-effort calls) and Gemini `generateContent` with `responseMimeType: application/json` and `responseJsonSchema`. Temperature 0.2. Output budget `AI_MAX_OUTPUT_TOKENS` (default 8192; reasoning models think inside it). Timeouts from `AI_TIMEOUT_SECONDS` (default 45). Each call returns a `Completion` (data, finish reason, token counts).
+- An unusable reply is classified, not just "malformed": `empty`, `truncated` (`finish_reason` `length` / `MAX_TOKENS`), `invalid_json`, `no_content`, or `schema_mismatch`. Groq's 400 `json_validate_failed` carries the rejected output; when it is a JSON object the agent validates it itself, so the repair names the exact fields. With an empty `failed_generation` the model produced no answer at all (observed with gpt-oss-20b, Dec 2026).
+- "Me" in the conversation is the signed-in admin: the prompt data includes `current_user`.
+- NVIDIA: `POST {NVIDIA_BASE_URL}/chat/completions` with `response_format: json_schema`, `stream: false`, `max_tokens` = `AI_MAX_OUTPUT_TOKENS` and `reasoning_effort` = `NVIDIA_REASONING_EFFORT` (`none`, `low`, `high`; the API defaults to `high`, the app to `low`). Reasoning arrives in `reasoning_content` and is ignored; `content` holds the JSON. `NVIDIA_REQUESTS_PER_MINUTE` (default 40, the account limit) is enforced before each call per API process: a call over the limit fails at once as `rate_limited`, so the chain moves to the next model. A 202 (result still pending) counts as a timeout.
+- **Task form selection** is prompt-guided and validator-enforced: the prompt asks the model to list each human responsibility, match it to a form by name, field names, types and options, use a clear single match without asking, ask when several fit, and when none fits say which step lacks a form, suggest its fields and ask an administrator to create it. The catalogue is reloaded every turn, so a form created mid-conversation is offered (and added to the schema's id enum) on the next message. `validate_graph()` still rejects any id outside the tenant catalogue.
+
+### Tenant context and security
+- Tenant and user come only from the verified token. AI routes are admin only (the same permission as workflow authoring); sessions are additionally filtered by `created_by`, so colleagues and other tenants get 404.
+- The prompt holds: active users (id, name, email, role), task types (id, name, field names, types, required, options), the node/operator/template spec, the conversation and the previous proposal. **Never**: password hashes, secrets, tokens, run payloads, files, other workflows or other tenants (RLS makes them unreadable here).
+- Tenant data and the previous proposal sit in marked `<data>` / `<proposal>` blocks and the prompt says to treat them as data. Enforcement does not rely on the prompt: every id is checked against the catalogue by `validate_graph()`, so an id from another tenant can never become a proposal or a draft.
+- The model has no tools: it cannot publish, run, call URLs, query the database or manage users.
+
+### Persistence, concurrency and acceptance
+- `ai_sessions` (migration `0005` adds `revision` and `updated_at`): `messages` holds the turns (`role`, `kind`, `content`, `questions`, `issues`, `created_at`), `last_proposal` the latest **valid** proposal, `workflow_id` the accepted draft. A session starts without a workflow.
+- A turn stores only if `revision` still matches the value read before the model call; otherwise 409 `conversation_changed` and nothing is written, so concurrent messages never interleave. Provider failures store nothing, so the same message can be retried.
+- **Accept** locks the session row. If `workflow_id` is set it returns that workflow (`created: false`); otherwise it revalidates `last_proposal` against the **current** catalogue (users and task types may have changed), returns 422 `invalid_graph` with details if anything is stale, and creates the workflow and sets `workflow_id` in one transaction. The workflow insert is audited (`create`, actor = the admin). Further messages on an accepted session return 409 `already_accepted`.
+- **Discard** deletes the session and proposal only; a draft already created is untouched.
+
+### Failures
+| Situation | Response |
+|---|---|
+| No key for the selected provider | The rest of the app works. `GET /api/ai/status` reports `available: false`; messages return 503 `ai_not_configured`; the page shows a notice. |
+| Timeout, rate limit, outage, rejected key | The same call goes to the next model in the chain: `AI_PROVIDER`'s model and its fallback model, then each other provider in `AI_PROVIDER_ORDER` (default `groq,gemini,nvidia`: Groq `openai/gpt-oss-120b`, Gemini, NVIDIA) that has a key. The failed model cools down: the provider's `Retry-After` or Groq's request/token reset headers, else 30 s for rate limits and outages, 60 s for timeouts, 5 min for a rejected key (at most 5 min), per API process. Once it has cooled down it is preferred again (`ai.provider_recovered`). Each call reaches each ready model at most once, and when every model is cooling down the call fails at once. Logged as `ai.provider_fallback` (provider, model, reason, provider error code, `cooldown_s`, `elapsed_ms`, next model). Only when no model can answer: 504 `ai_timeout`, 429 `ai_rate_limited` or 503 `ai_unavailable`, saying the conversation is saved and roughly when to retry; nothing is stored, so the same message can be resent. Provider bodies are never passed on (they may echo the prompt). |
+| Empty, cut-off, non-JSON or schema-breaking reply | Counts as a technical problem: one repair call, then an `invalid` turn. |
+| Valid JSON, invalid graph after repair | `invalid` turn listing the problems; previous proposal kept. |
+
+Logs: `ai.turn_completed` (session id, provider and model that answered, outcome, generations, repairs, issue count, finish reason, input and output tokens, duration), `ai.validation_failed` WARNING per rejected generation (attempt, `stage` = `provider_output` / `response_schema` / `graph_conversion` / `graph_validation`, `error_type`, first `field` path, `actual_type`, provider error code, finish reason, issue count, `repair_scheduled`), `ai.generation_failed` (reason code and provider error code), `ai.proposal_accepted` (session and workflow ids). Prompts, messages, replies, field values, URLs and keys are never logged.
 
 ### Graph validation (one validator for both the builder and the AI)
 1. **Schema**: a Pydantic discriminated union on `type`. Unknown types or bad config give field-level errors, such as `webhook "to_finance": timeout_seconds must be 1–30`.
@@ -784,6 +879,7 @@ sequenceDiagram
    - Each handle has at most one edge (no fan-out), and there are no cycles.
    - Every node is reachable from the trigger.
    - Conditions have both `true` and `false` edges.
+   - Every condition rule names a field to check (`left` not blank) and, unless the operator is `is_empty`, a value to compare with. An empty or half-filled condition cannot be published (M7 fix; drafts may still be saved).
 3. **References**:
    - `task_type_id` and static assignees belong to this tenant, and assignees are active.
    - Template paths start with `trigger.payload` or `nodes.<id>.output`, where `<id>` **dominates** the node: every path from the trigger to the node passes through `<id>`. Branches may converge (two edges into one node), so being an ancestor on one route is not enough. Graphs are small, so it's computed with the standard dominator fixpoint.
@@ -797,6 +893,8 @@ Drafts can be saved while invalid. **Publishing requires a valid graph.**
 
 Two separate projects. They are developed and run independently, and packaged together in one ZIP for delivery.
 
+Modules are grouped by business domain, following the code-organisation rules in `CLAUDE.md`.
+
 ```
 workflow-engine/                   # repo / ZIP root (no code here)
 ├── README.md                      # overview, links to both READMEs, start order: backend then frontend
@@ -805,33 +903,41 @@ workflow-engine/                   # repo / ZIP root (no code here)
 ├── workflow-engine-backend/          # Python project, own pyproject (one git repo at root, no nested .git)
 │   ├── app/
 │   │   ├── main.py                # FastAPI app, CORS, routers, error handlers
-│   │   ├── core/                  # config, security (JWT, bcrypt, HMAC), db (engines, tenant_session, platform_session), errors
-│   │   ├── models/                # SQLAlchemy models
-│   │   ├── schemas/               # Pydantic API schemas (source of the OpenAPI spec)
-│   │   ├── api/                   # routers: auth, platform, settings, users, task_types, workflows, runs, hooks, tasks, files, notifications, audit, ai, mock
-│   │   ├── services/              # business logic + audit hook, rate_limit, trigger_service, task_service, workflow_service
+│   │   ├── core/                  # config, security (JWT, bcrypt, HMAC), db (engines, tenant_session, platform_session), errors, audit hook, redaction
+│   │   ├── models.py              # SQLAlchemy models, all tables in one module
+│   │   ├── schemas/               # Pydantic API schemas (source of the OpenAPI spec): common (health, errors, RunStatus),
+│   │   │                          # auth, administration, platform, workflows (incl. runs), tasks (incl. task types,
+│   │   │                          # notifications, files), hooks, ai (M8)
+│   │   ├── api/                   # router.py (/api prefix), deps.py; auth, administration (users, settings, audit),
+│   │   │                          # platform, workflows (incl. run history), tasks (incl. task types, notifications, files),
+│   │   │                          # hooks, mock (dev), ai (M8). Health is registered in main.py
+│   │   ├── services/              # business rules and transactions: trigger_service (incl. rate limit), workflow_service
+│   │   │                          # (incl. run history), task_service (incl. notifications), task_forms, task_type_service,
+│   │   │                          # user_service, tenant_service, file_service, audit_service, auth_service
 │   │   ├── engine/                # templates, conditions, graph (validator), traversal, handlers/, runner, simulate
-│   │   ├── worker/                # __main__.py: claim loop
-│   │   └── ai/                    # context builder, prompts, agent (tools)
+│   │   ├── worker/                # loop.py (claim, recover, idle sleep), __main__.py (signals, start/stop)
+│   │   └── ai/                    # context.py (tenant catalogue), prompts.py, agent.py (LangGraph), providers.py (Groq, Gemini)
 │   ├── migrations/                # Alembic: tables, RLS policies, claim_next_run()
-│   ├── db/init/01_roles.sql
-│   ├── scripts/                   # seed.py, trigger.py (signed demo calls), export_openapi.py
+│   ├── scripts/                   # db_bootstrap.py (roles + databases on Neon), seed.py (demo tenants), trigger.py (demo trigger calls)
 │   ├── tests/
 │   │   ├── unit/                  # test_conditions, test_traversal (simulate), test_idempotency (decide_idempotency), templates, validator
 │   │   └── integration/           # idempotency concurrency, RLS fail-safe, tenant delete, task double-submit
 │   ├── pyproject.toml
-│   ├── docker-compose.yml         # db (+ optional api, worker)
-│   ├── .env.example               # DATABASE_URL_APP, DATABASE_URL_WORKER, DATABASE_URL_PLATFORM, DATABASE_URL_OWNER, JWT_SECRET, CORS_ORIGINS, ANTHROPIC_API_KEY, LLM_MODEL, SYNC_WAIT_SECONDS, UPLOAD_DIR
-│   │                              # plus TEST_DATABASE_URL_*, LOG_LEVEL, POSTGRES_PASSWORD and WF_*_PASSWORD (optional local Docker),
-│   │                              # SYNC_MAX_CONCURRENT (M4). Database URL variables exist from M0 (Neon) and are read from M1.
+│   ├── .env.example               # DATABASE_URL (Neon owner URI; role URLs derived, §4), JWT_SECRET, CORS_ORIGINS, LOG_LEVEL,
+│   │                              # AI_PROVIDER, GROQ_API_KEY, GROQ_MODEL, GEMINI_API_KEY, GEMINI_MODEL, AI_TIMEOUT_SECONDS (M8), POLL_TOKEN_SECRET, SYNC_WAIT_SECONDS, SYNC_MAX_CONCURRENT (M4);
+│   │                              # optional: JWT_EXPIRE_MINUTES, UPLOAD_DIR, DATABASE_URL_* / TEST_DATABASE_URL_* overrides
 │   └── README.md
 │
 └── workflow-engine-frontend/                 # TypeScript project, own package.json
     ├── src/
-    │   ├── api/                   # client.ts (fetch + token + error mapping), schema.d.ts (generated), hooks/
-    │   ├── auth/                  # token store, ProtectedRoute, role guard
-    │   ├── pages/                 # Login, Platform/Tenants, Workflows, Builder, Runs, RunDetail, Tasks, TaskForm, Admin/*
-    │   └── components/            # builder/ (canvas, palette, config panels), nodes/, ai/ChatPanel, forms/DynamicField, NotificationBell
+    │   ├── api/                   # client.ts (fetch, token, 401, upload/download), schema.d.ts (generated), types.ts (aliases)
+    │   ├── components/            # AppShell (sidebar, role guards), ui.tsx (shared controls), icons.tsx
+    │   ├── features/              # one folder per feature, each with api.ts (query hooks) and its pages:
+    │   │                          # auth, overview (admin landing page), workflows (list, run history, execution map,
+    │   │                          # run dialog), builder (canvas, nodes, config panel), tasks (inbox, task review,
+    │   │                          # dynamic form, notifications), admin, platform, ai (M8)
+    │   ├── lib/                   # utils.ts (formatting, error mapping), theme.ts (light/dark/system)
+    │   └── router.tsx             # routes; the builder chunk is lazy-loaded
     ├── package.json               # scripts: dev, build, gen:api, lint
     ├── .env.example               # VITE_API_BASE_URL
     └── README.md
@@ -842,10 +948,12 @@ workflow-engine/                   # repo / ZIP root (no code here)
 |---|---|
 | `/login` | Email + password |
 | `/platform/tenants` | Super admin: list, create (with first admin), suspend, delete |
-| `/workflows` | List; create, rename, duplicate, archive, delete |
-| `/workflows/:id` | React Flow canvas, node palette, config side panel, Save draft / Validate / Publish, versions dropdown + Rollback, webhook URL, AI chat panel |
-| `/workflows/:id/runs`, `/runs/:id` | Run list with status filter, step-by-step detail |
-| `/tasks`, `/tasks/:id` | My open tasks, dynamic form, Complete / Reject |
+| `/overview` | Admin landing page: totals, seven-day activity, status split, recent runs, tasks waiting for people, per-workflow summary |
+| `/workflows` | Active and Archived views with search; state, live version, latest run, run counts; Open, Run, Run history, and a menu for rename, duplicate, archive or restore, delete |
+| `/workflows/:id` | React Flow canvas, node palette, config side panel, Save draft / Validate / Publish, versions dropdown + Rollback, webhook URL |
+| `/ai-architect?session=` | AI Architect (admins): centred prompt with examples, then chat (left) beside the read-only proposal on the run-history canvas (right), with step inspector, validation status, Accept as draft and Discard. Chat and Preview tabs below 1024px. The session id in the URL resumes the conversation after a reload |
+| `/workflows/:id/runs`, `/runs/:id` | Run list with status filter, source, completion and duration; run detail with the execution path drawn read-only on the run's own version (green succeeded, red failed, amber paused, blue running, grey not run), steps in order, webhook calls, task decisions and the original request |
+| `/tasks`, `/tasks/:id` | Inbox beside the selected task on wide screens, separate views on small ones; review page with overview, request details, instructions, the form, decisions with their real next steps, and the outcome once decided |
 | `/admin/users`, `/admin/task-types`, `/admin/settings`, `/admin/audit` | Tenant admin pages; "Needs reassignment" sits on the users page |
 
 **Builder operations** (all required by the brief):
@@ -899,7 +1007,7 @@ Backend milestones (M1–M6) can be fully checked with curl and pytest before th
 - [ ] **M5 Workflows + tasks API**: CRUD, draft/publish/rollback, task types, task complete/reassign, notifications, files, audit, platform routes.
 - [ ] **M6 Seed script** plus `scripts/trigger.py`. Full ticket flow works with curl.
 - [ ] **M7 Frontend**: run `gen:api`, then build login, workflows, builder, runs, tasks and admin pages against the running backend.
-- [ ] **M8 AI assistant**: backend `/api/ai` (tools, validation, accept to draft), then the frontend chat panel.
+- [ ] **M8 AI Architect**: LangGraph agent with Groq/Gemini providers, `/api/ai` (clarify, propose, modify, validate, accept to draft, discard), the `/ai-architect` page.
 - [ ] **M9** A README in each project (setup, env, run; the backend one also covers seed and tests with output), a root README with start order, `.env.example` in both, a fresh-clone run of each, and one zip without `node_modules`, `.venv`, `dist` or `.env`.
 - [ ] **M10** Architecture PDF (8–12 pages), then rehearse the 15–20 min demo.
 
@@ -921,6 +1029,10 @@ Backend milestones (M1–M6) can be fully checked with curl and pytest before th
 | Execution persistence | Run state, current node and context in Postgres, committed after every node. Workers claim runs with `SKIP LOCKED` and a lease. | Message broker (RabbitMQ/Redis) plus workers | One source of truth and fewer moving parts. Committed progress survives a restart, and a lease token stops a stale worker overwriting newer results. A webhook whose response was lost can repeat (mitigated by `X-Idempotency-Key`). Cost: the DB carries queue load. Next step at scale is a broker with an outbox. |
 | Task pause/resume | The run is saved as `paused` at the task node, with nothing in memory. Completing the task queues the successor in one transaction. | Keep a coroutine or thread waiting for the decision | Tasks take hours or days and must survive restarts and new versions. Pinning the run to its version keeps it on its original rules. |
 | AI output validation | Pydantic discriminated union per node type, plus the same `validate_graph()` the manual builder uses. Proposals are never saved until accepted. | Trust any JSON that parses, or validate only on publish | Valid JSON can still be a broken graph (wrong tenant's user, missing branch, bad reference). One validator keeps manual and AI parity. |
+| AI orchestration | One LangGraph state graph with deterministic routing, invoked per message; state persisted in `ai_sessions`. One model call per turn, at most one repair call. | Plain function calls; a multi-agent or tool-calling loop; LangGraph checkpointer | The graph makes the bounded flow (load → generate → validate → repair once → store) explicit and testable. Tool-calling loops are unbounded and harder to secure; a checkpointer would add a second store for state Postgres already holds. Cost: a framework dependency (and `langchain-core`) for a small graph. |
+| AI providers | Groq first, Gemini configurable, both over REST with JSON-Schema output; an ordered fallback chain on rate limits and outages (added after live testing hit Groq's free-tier limit) | Provider SDKs; fail and ask the user to retry | httpx is already a dependency, so each provider is ~40 lines behind one interface. Fallback keeps a conversation going; every reply is validated the same way whichever model wrote it, so a weaker fallback can only cause a repair or a clarification, never an invalid proposal. Cost: replies may differ in style between models, and provider API changes are ours to track. |
+| Tenant deletion record | The tenant's audit trail is deleted with its data; the deletion is recorded only in the runtime log as `tenant.deleted` with the tenant id and platform admin id. | Keep a platform-level audit table that survives tenant deletion | The brief requires deleting all of a tenant's data, including its audit log. Cost: the deletion record lives only as long as runtime logs are retained, and it is not queryable from the app. |
+| Poll tokens | Derived: `base64url(HMAC-SHA256(POLL_TOKEN_SECRET, run_id))`, nothing stored. | Random token stored hashed on the run | A duplicate trigger (often a retry after a lost response) must return a working token, which a shown-once random token cannot. Cost: rotating the secret invalidates every outstanding token. |
 
 ## 16. Open questions (assumed answers until confirmed)
 
@@ -931,7 +1043,9 @@ Backend milestones (M1–M6) can be fully checked with curl and pytest before th
 | Signing secret: inbound, outbound or both? | Outbound only (`X-Webhook-Signature`). Inbound calls are authenticated by the hook token. One secret both ways would let receivers forge triggers. If inbound is required, add a **separate** inbound secret. |
 | In-flight runs when a tenant is suspended? | Frozen (not claimed), resume on reactivation |
 | Notification channel? | In-app only |
-| Poll token for a duplicate trigger? | **Open, decide before M4** (see §8). Must still give the caller a working token; `null` is not acceptable. Leading option: `HMAC-SHA256(POLL_TOKEN_SECRET, run_id)`. |
+| Cross-tenant database access without `BYPASSRLS`? | **Decided (M1):** no role has `BYPASSRLS`. `wf_platform` gets permissive policies on `tenants` (`SELECT`, `INSERT`, `UPDATE`), `users` (`SELECT`, `INSERT`) and `audit_logs` (`INSERT` only), and no `DELETE` anywhere. `claim_next_run()` is a `SECURITY DEFINER` function owned by `wf_owner`, backed by policies `TO wf_owner` (`SELECT`/`UPDATE` on `workflow_runs`, `SELECT` on `tenants`); only `wf_worker` may execute it. Roles are created with plain SQL as `neondb_owner`, with no console roles and no ownership transfers. Tenant deletion is unchanged (`wf_app`, scoped, `WHERE id = :id`, exactly one row). |
+| Poll token for a duplicate trigger? | **Decided (M4):** `base64url(HMAC-SHA256(POLL_TOKEN_SECRET, run_id))`, nothing stored, `poll_token_hash` dropped. A duplicate returns the same token. |
+| Sync wait capacity? | **Decided (M4):** semaphore of `SYNC_MAX_CONCURRENT` (default 20) per API process; when full, 202 immediately. |
 
 ---
 

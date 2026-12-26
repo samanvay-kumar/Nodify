@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from app.core.errors import AppError
-from app.schemas.errors import ErrorDetail
+from app.schemas.common import ErrorDetail
 
 
 class SignupBody(BaseModel):

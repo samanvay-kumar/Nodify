@@ -1,1 +1,353 @@
 @import "tailwindcss";
+
+/* The theme is a class on <html>, set before first paint by the script in index.html. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Geist", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+}
+
+/* Semantic colours. Components use these names, never raw neutrals, so both themes stay in step. */
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-sidebar: var(--sidebar);
+  --color-surface: var(--surface);
+  --color-subtle: var(--subtle);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-fg-2: var(--fg-2);
+  --color-fg-3: var(--fg-3);
+  --color-fg-4: var(--fg-4);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-fg: var(--accent-fg);
+  --color-on-accent: var(--on-accent);
+  --color-danger: var(--danger);
+  --color-danger-hover: var(--danger-hover);
+  --color-on-danger: var(--on-danger);
+  --shadow-xs: var(--elev-1);
+  --shadow-sm: var(--elev-1);
+  --shadow-lg: var(--elev-2);
+}
+
+/*
+ * Graphite Mint: neutral graphite surfaces, mint only where something is actionable or selected
+ * (primary buttons, the active navigation marker, focus, AI Architect), so status colours keep
+ * their meaning.
+ */
+:root {
+  color-scheme: light;
+  --canvas: #f7f7f8;
+  --sidebar: #ffffff;
+  --surface: #ffffff;
+  --subtle: #f4f4f5;
+  --muted: #ececee;
+  --line: #e4e4e7;
+  --line-strong: #d4d4d8;
+  --fg: #18181b;
+  --fg-2: #3f3f46;
+  --fg-3: #63636c;
+  --fg-4: #686871;
+  --accent: #047857;
+  --accent-hover: #065f46;
+  --accent-soft: #eaf6f0;
+  --accent-fg: #047857;
+  --on-accent: #ffffff;
+  --danger: #dc2626;
+  --danger-hover: #b91c1c;
+  --on-danger: #ffffff;
+  --dots: #d4d4d8;
+  --edge: #71717a;
+  --edge-negative: #e11d48;
+  --glass-highlight: rgb(255 255 255 / 0.7);
+  --ambient-strength: 8%;
+  --ambient-neutral: rgb(255 255 255 / 0.9);
+  --glass-shadow: 0 1px 2px rgb(24 24 27 / 0.05), 0 12px 32px -12px rgb(24 24 27 / 0.16);
+  --elev-1: 0 1px 2px rgb(24 24 27 / 0.04), 0 1px 3px -1px rgb(24 24 27 / 0.04);
+  --elev-2: 0 1px 2px rgb(24 24 27 / 0.05), 0 8px 24px -10px rgb(24 24 27 / 0.14);
+}
+
+/*
+ * Dark theme. Status tints (red, amber, emerald, sky, violet) keep their utility names:
+ * the pale steps become dim tinted surfaces and the deep steps become light text colours, so a
+ * badge or alert written once reads correctly in both themes.
+ */
+.dark {
+  color-scheme: dark;
+  --canvas: #09090b;
+  --sidebar: #101012;
+  --surface: #18181b;
+  --subtle: #202023;
+  --muted: #27272a;
+  --line: #2d2d32;
+  --line-strong: #3f3f46;
+  --fg: #fafafa;
+  --fg-2: #d4d4d8;
+  --fg-3: #a1a1aa;
+  --fg-4: #8f8f99;
+  --accent: #34d399;
+  --accent-hover: #6ee7b7;
+  --accent-soft: color-mix(in oklab, #34d399 12%, #18181b);
+  --accent-fg: #6ee7b7;
+  /* Deep green on mint reads at well over 7:1; white on mint would not. */
+  --on-accent: #04241a;
+  --danger: #f87171;
+  --danger-hover: #fca5a5;
+  --on-danger: #1a0707;
+  --dots: #27272a;
+  --edge: #8b8b95;
+  --edge-negative: #fb7185;
+  --glass-highlight: rgb(255 255 255 / 0.06);
+  --ambient-strength: 11%;
+  --ambient-neutral: rgb(255 255 255 / 0.035);
+  --glass-shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 16px 40px -16px rgb(0 0 0 / 0.75);
+  /* In the dark, a hairline of light on the top edge separates layers better than shadow alone. */
+  --elev-1: inset 0 1px 0 rgb(255 255 255 / 0.03), 0 1px 2px rgb(0 0 0 / 0.45);
+  --elev-2: inset 0 1px 0 rgb(255 255 255 / 0.04), 0 10px 30px -12px rgb(0 0 0 / 0.7);
+
+  --color-red-50: color-mix(in oklab, #ef4444 12%, #18181b);
+  --color-red-100: color-mix(in oklab, #ef4444 20%, #18181b);
+  --color-red-200: color-mix(in oklab, #ef4444 32%, #18181b);
+  --color-red-300: color-mix(in oklab, #ef4444 48%, #18181b);
+  --color-red-600: #f87171;
+  --color-red-700: #fca5a5;
+  --color-red-800: #fecaca;
+  --color-red-900: #fee2e2;
+
+  --color-amber-50: color-mix(in oklab, #f59e0b 12%, #18181b);
+  --color-amber-100: color-mix(in oklab, #f59e0b 20%, #18181b);
+  --color-amber-200: color-mix(in oklab, #f59e0b 32%, #18181b);
+  --color-amber-300: color-mix(in oklab, #f59e0b 48%, #18181b);
+  --color-amber-600: #fbbf24;
+  --color-amber-700: #fcd34d;
+  --color-amber-800: #fde68a;
+  --color-amber-900: #fef3c7;
+
+  --color-emerald-50: color-mix(in oklab, #10b981 12%, #18181b);
+  --color-emerald-100: color-mix(in oklab, #10b981 20%, #18181b);
+  --color-emerald-200: color-mix(in oklab, #10b981 32%, #18181b);
+  --color-emerald-300: color-mix(in oklab, #10b981 48%, #18181b);
+  --color-emerald-600: #34d399;
+  --color-emerald-700: #6ee7b7;
+  --color-emerald-800: #a7f3d0;
+  --color-emerald-900: #d1fae5;
+
+  --color-sky-50: color-mix(in oklab, #0ea5e9 12%, #18181b);
+  --color-sky-200: color-mix(in oklab, #0ea5e9 32%, #18181b);
+  --color-sky-600: #38bdf8;
+  --color-sky-700: #7dd3fc;
+
+  --color-violet-50: color-mix(in oklab, #8b5cf6 12%, #18181b);
+  --color-violet-200: color-mix(in oklab, #8b5cf6 32%, #18181b);
+  --color-violet-600: #a78bfa;
+  --color-violet-700: #c4b5fd;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-canvas font-sans text-sm text-fg antialiased;
+    touch-action: manipulation;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-accent;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--accent) 28%, transparent);
+  }
+}
+
+/*
+ * Restrained glass for floating chrome only (composer, proposal actions, canvas controls, popovers).
+ * Business data stays on opaque surfaces. Without backdrop-filter, or when the person asks for less
+ * transparency, it falls back to the opaque surface.
+ */
+@utility glass {
+  background: color-mix(in oklab, var(--surface) 74%, transparent);
+  border: 1px solid color-mix(in oklab, var(--line-strong) 70%, transparent);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), var(--glass-shadow);
+  -webkit-backdrop-filter: blur(14px) saturate(1.5);
+  backdrop-filter: blur(14px) saturate(1.5);
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    background: var(--surface);
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    background: var(--surface);
+    backdrop-filter: none;
+  }
+}
+
+/*
+ * A faint pool of mint light from above, AI Architect's signature. One soft radial wash, no hard
+ * edges; it carries no information, so it stays well below text contrast.
+ */
+@utility ambient-mint {
+  background-image: radial-gradient(
+    ellipse 70% 55% at 50% -10%,
+    color-mix(in oklab, var(--accent) var(--ambient-strength), transparent),
+    transparent 70%
+  );
+}
+
+/* Page depth: a soft neutral light from the top of the content area, never tinted. */
+@utility ambient-page {
+  background-image: radial-gradient(ellipse 80% 50% at 50% -20%, var(--ambient-neutral), transparent 70%);
+  background-attachment: local;
+}
+
+/* The empty canvas behind AI Architect's first prompt: the grid the workflow will be drawn on. */
+@utility canvas-grid {
+  background-image: radial-gradient(var(--dots) 1.1px, transparent 1.5px);
+  background-size: 20px 20px;
+  mask-image: radial-gradient(ellipse 70% 60% at 50% 45%, #000 35%, transparent 100%);
+}
+
+/* React Flow chrome follows the theme through its own variables. */
+.react-flow {
+  --xy-background-color: var(--canvas);
+  --xy-controls-button-background-color: transparent;
+  --xy-controls-button-background-color-hover: var(--muted);
+  --xy-controls-button-color: var(--fg-2);
+  --xy-controls-button-color-hover: var(--fg);
+  --xy-controls-button-border-color: var(--line);
+  --xy-controls-box-shadow: none;
+  --xy-minimap-background-color: var(--surface);
+  --xy-minimap-mask-background-color: color-mix(in oklab, var(--canvas) 70%, transparent);
+  --xy-attribution-background-color: transparent;
+  --xy-edge-label-background-color: var(--surface);
+  --xy-edge-label-color: var(--fg-2);
+}
+
+/* Canvas controls and the minimap float over the graph, so they take the glass treatment. */
+.react-flow__controls,
+.react-flow__minimap {
+  @apply glass overflow-hidden rounded-lg;
+}
+/* Branch labels stay legible over crossing edges in both themes. */
+.react-flow__edge-textbg {
+  filter: drop-shadow(0 1px 1px rgb(0 0 0 / 0.08));
+}
+.react-flow__controls-button {
+  border-bottom-color: var(--line);
+}
+
+/* A short, subtle entrance for menus and dialogs; skipped when reduced motion is preferred. */
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: translateY(-2px) scale(0.985);
+  }
+}
+.animate-pop {
+  animation: pop 120ms ease-out;
+}
+/* Three dots while the assistant works; the step is real (a request in flight), not fake progress. */
+@keyframes working {
+  0%, 80%, 100% { opacity: 0.25; }
+  40% { opacity: 1; }
+}
+.working-dots > span {
+  animation: working 1.2s ease-in-out infinite;
+}
+.working-dots > span:nth-child(2) { animation-delay: 0.15s; }
+.working-dots > span:nth-child(3) { animation-delay: 0.3s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pop,
+  .animate-pulse,
+  .working-dots > span {
+    animation: none;
+  }
+  .working-dots > span { opacity: 0.7; }
+}
+
+/* --- Sign-in ------------------------------------------------------------------------------ */
+
+/* Translucent graphite card over the moving background; solid where blur is unavailable. */
+.auth-card {
+  background: color-mix(in oklab, var(--surface) 78%, transparent);
+  border: 1px solid color-mix(in oklab, var(--line-strong) 75%, transparent);
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    0 1px 2px rgb(0 0 0 / 0.06),
+    0 24px 64px -24px rgb(0 0 0 / 0.35);
+  -webkit-backdrop-filter: blur(12px) saturate(1.3);
+  backdrop-filter: blur(12px) saturate(1.3);
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .auth-card {
+    background: var(--surface);
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .auth-card {
+    background: var(--surface);
+    backdrop-filter: none;
+  }
+}
+
+/* Browser autofill keeps the theme's field colours instead of the default yellow or blue. */
+.auth-card input:-webkit-autofill,
+.auth-card input:-webkit-autofill:hover,
+.auth-card input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--fg);
+  caret-color: var(--fg);
+  box-shadow: 0 0 0 1000px var(--surface) inset;
+  transition: background-color 9999s ease-out 0s;
+}
+
+/* Ribbons drift sideways and sway at different speeds; transform only, never blur or paths. */
+.flow-ribbon {
+  opacity: var(--flow-opacity);
+  transform-box: view-box;
+  transform-origin: center;
+  will-change: transform;
+}
+.flow-a {
+  animation: flow-drift 46s ease-in-out infinite alternate, flow-sway 17s ease-in-out infinite alternate;
+}
+.flow-b {
+  animation: flow-drift 58s ease-in-out -12s infinite alternate-reverse, flow-sway 21s ease-in-out -6s infinite alternate;
+}
+.flow-c {
+  opacity: calc(var(--flow-opacity) * 0.7);
+  animation: flow-drift 70s ease-in-out -30s infinite alternate, flow-sway 25s ease-in-out -9s infinite alternate-reverse;
+}
+@keyframes flow-drift {
+  from { translate: 0 0; }
+  to { translate: -38% 0; }
+}
+@keyframes flow-sway {
+  from { transform: rotate(-2.5deg) scaleY(0.92); }
+  to { transform: rotate(2deg) scaleY(1.08); }
+}
+:root {
+  --flow-opacity: 0.5;
+}
+.dark {
+  --flow-opacity: 0.55;
+}
+/* Fades the strands toward the centre and edges, so motion stays behind the card, not under the fields. */
+.flow-veil {
+  background:
+    radial-gradient(ellipse 34rem 30rem at 50% 50%, var(--canvas) 30%, transparent 100%),
+    radial-gradient(ellipse 120% 90% at 50% 50%, transparent 55%, var(--canvas) 100%);
+  opacity: 0.85;
+}
+@media (prefers-reduced-motion: reduce) {
+  .flow-ribbon {
+    animation: none;
+    will-change: auto;
+  }
+}
