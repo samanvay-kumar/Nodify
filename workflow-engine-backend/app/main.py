@@ -3,6 +3,7 @@
 There is no module-level ``app``: importing this module reads no settings and no .env file.
 """
 
+import asyncio
 import logging
 import threading
 from collections.abc import AsyncIterator
@@ -15,10 +16,11 @@ from app.ai.providers import build_provider
 from app.api import hooks, mock
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
-from app.core.db import Database
+from app.core.db import Database, WorkerDatabase
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging, log_event
 from app.schemas.common import ErrorResponse, HealthResponse
+from app.worker.loop import EmbeddedWorker
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +44,18 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     database = database or Database(settings)
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
-        database.dispose()
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        worker = EmbeddedWorker(WorkerDatabase(settings)) if settings.run_worker_in_api else None
+        app.state.worker = worker
+        if worker is not None:
+            worker.start()
+        try:
+            yield
+        finally:
+            if worker is not None:
+                # Off the event loop: the current step may need a while to commit.
+                await asyncio.to_thread(worker.stop)
+            database.dispose()
 
     app = FastAPI(title="Nodify API", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings

@@ -83,6 +83,7 @@ flowchart LR
 - Each project has its own dependencies, `.env.example`, README and tests. **Neither imports code from the other.**
 - The only link between them is the HTTP API, described by the backend's OpenAPI spec (§9.1).
 - The worker stays in the backend project: it shares the models and engine with the API, and runs as a separate process. Splitting it into its own service is out of scope.
+- Hosted demo only: on a single free web service with no worker service (Render Free), `RUN_WORKER_IN_API=true` runs the same `run_worker()` loop on a thread inside the API (`EmbeddedWorker`, one per process, own `wf_worker` pool, started and stopped by the lifespan). Claims, leases and recovery are unchanged. Locally the worker stays a separate process.
 - The frontend is a pure client. All validation, permissions and tenant checks happen in the backend; the frontend only shows the errors it gets back.
 
 ---

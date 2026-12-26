@@ -288,6 +288,59 @@ $ npm run build
 
 I didn't measure code coverage, so no coverage percentage is reported.
 
+## Deployment
+
+The hosted demo runs on free tiers: the frontend on **Vercel**, the API on one **Render** web service with the worker embedded in it, and the existing **Neon** database.
+
+### Local and hosted worker
+
+| | Local | Render |
+| --- | --- | --- |
+| `RUN_WORKER_IN_API` | `false` (default) | `true` |
+| Worker | Its own process: `uv run python -m app.worker` | A background thread inside the API, started and stopped by the app's lifespan |
+
+Render's free plan has no background workers, so the API runs the worker loop itself. It uses its own `wf_worker` connection pool and the same claim, lease and recovery rules. Run exactly one API process (`--workers 1`); only one embedded worker starts per process.
+
+### Deployment order
+
+1. **Render (API).** In the Render Dashboard choose **New → Blueprint** and select this repository. `render.yaml` defines the service:
+
+   | Setting | Value |
+   | --- | --- |
+   | Root directory | `workflow-engine-backend` |
+   | Build command | `uv sync --frozen` |
+   | Start command | `uv run uvicorn app.main:create_app --factory --host 0.0.0.0 --port $PORT --workers 1` |
+   | Health check | `/api/health` |
+   | Python | `PYTHON_VERSION=3.12.16` |
+
+   Enter the prompted secrets: `DATABASE_URL`, `JWT_SECRET`, `POLL_TOKEN_SECRET`, `CORS_ORIGINS` and the AI keys. Use a temporary `CORS_ORIGINS` such as `http://localhost:5173` until the Vercel URL exists. When sharing the local database, reuse the local `POLL_TOKEN_SECRET` so poll tokens issued locally stay valid.
+2. **Vercel (frontend).** Import the repository, set the root directory to `workflow-engine-frontend` and add `VITE_API_BASE_URL=https://<your-api>.onrender.com`. `vercel.json` sets `npm ci`, `npm run build`, the `dist` output and the rewrite that lets React Router handle page refreshes. The build fails if `VITE_API_BASE_URL` is missing or points at localhost, because the value is fixed into the bundle at build time.
+3. **Back to Render.** Set `CORS_ORIGINS` to the Vercel URL, for example `https://nodify.vercel.app`, and redeploy.
+4. **Seeded webhook URLs.** The seed points webhook steps at `http://localhost:8000/mock/...`. Without a change, hosted runs of the seeded workflows retry and then fail. In the builder, change `http://localhost:8000` to the Render URL in the webhook steps of Ticket routing, Refund request, Leave approval and Onboarding, then publish. Running the seed again with `--base-url` also works, but it deletes and recreates the demo tenants and their data.
+
+The schema already exists in the shared database, so no migration or seed runs on deploy. Apply a future migration from your own machine with `uv run alembic upgrade head`.
+
+### Environment variables
+
+| Platform | Required | Optional |
+| --- | --- | --- |
+| Render | `DATABASE_URL`, `JWT_SECRET`, `POLL_TOKEN_SECRET`, `CORS_ORIGINS`, `RUN_WORKER_IN_API=true`, `PYTHON_VERSION` | `GROQ_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `AI_PROVIDER`, `AI_PROVIDER_ORDER`, `LOG_LEVEL`, `AI_TIMEOUT_SECONDS` and the other optional settings in `workflow-engine-backend/.env.example` |
+| Vercel | `VITE_API_BASE_URL` | |
+
+### Free-tier limitations
+
+- **Sleep.** Render stops a free web service after 15 minutes without traffic, and the next request takes about a minute to start it. While it sleeps, the embedded worker sleeps too: queued runs and scheduled webhook retries continue on the next visit, and nothing is lost.
+- **Uploaded files.** The filesystem is temporary and the free plan has no persistent disk. Files uploaded to task forms are removed on every redeploy or restart. Their records remain and download as 404 *File not found*. Files uploaded locally are not on Render either.
+- **Limits.** 512 MB of memory, 0.1 CPU and 750 free instance hours per workspace each month.
+- **Shared database.** Local and hosted instances see the same data. Stop the local worker while testing the hosted site, otherwise it may claim hosted runs and call `localhost`.
+
+### Post-deployment checks
+
+1. `https://<api>/api/health` returns `{"status":"ok"}`, and the Render log shows `worker.started mode=embedded`.
+2. The Vercel site loads, sign-in with a seed account works, and refreshing a page such as `/workflows` does not return 404.
+3. **Run workflow** on a seeded workflow (after updating its webhook URLs) reaches *Succeeded* or *Paused*, and its steps appear in run history.
+4. Triggering a run with `scripts.trigger` against the Render trigger URL returns a run whose status changes from `queued` to a final state.
+
 ## Architecture Documentation
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) explains the design in detail: data model and row-level security, database roles, execution engine and worker, trigger API and idempotency, task flow, AI Architect, and the main design decisions. The backend and frontend folders each have a README with configuration tables and project-specific notes.

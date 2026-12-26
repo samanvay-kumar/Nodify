@@ -149,6 +149,9 @@ class Settings(DatabaseSettings):
     sync_wait_seconds: float = Field(default=30, gt=0, le=120)
     sync_max_concurrent: int = Field(default=20, ge=1)
     upload_dir: Path = Path("uploads")
+    # Runs the worker loop on a thread inside the API, for hosts with no separate worker
+    # service (one API process only). Locally the worker stays its own process.
+    run_worker_in_api: bool = False
     # AI Architect (M8). Only the selected provider's key is needed; without it the rest of the
     # app works and the AI endpoints answer 503.
     ai_provider: AiProvider = "groq"

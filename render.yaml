@@ -1,0 +1,44 @@
+# Render Blueprint: the Nodify API on one free web service, with the worker embedded in it
+# (RUN_WORKER_IN_API). Variables marked `sync: false` are entered in the Render Dashboard when
+# the Blueprint is first created; values are never stored here.
+services:
+  - type: web
+    name: nodify-api
+    runtime: python
+    plan: free
+    rootDir: workflow-engine-backend
+    buildCommand: uv sync --frozen
+    # One process only: the embedded worker runs once per process.
+    startCommand: uv run uvicorn app.main:create_app --factory --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      # Render needs the full version here; it matches .python-version (3.12).
+      - key: PYTHON_VERSION
+        value: 3.12.16
+      - key: RUN_WORKER_IN_API
+        value: "true"
+      - key: LOG_LEVEL
+        value: INFO
+      # Neon owner URI (direct host, sslmode=require). Role URLs are derived from it.
+      - key: DATABASE_URL
+        sync: false
+      # Reuse the local values when sharing the local database: poll tokens issued locally
+      # stay valid only with the same POLL_TOKEN_SECRET.
+      - key: JWT_SECRET
+        sync: false
+      - key: POLL_TOKEN_SECRET
+        sync: false
+      # The deployed frontend origin, e.g. https://nodify.vercel.app (comma-separated list).
+      - key: CORS_ORIGINS
+        sync: false
+      - key: AI_PROVIDER
+        value: groq
+      - key: AI_PROVIDER_ORDER
+        value: groq,gemini,nvidia
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
